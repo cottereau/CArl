@@ -1,0 +1,13 @@
+services:
+  carl-fea:
+    build: .
+    volumes:
+      - .:/home/jovyan/work
+    ports:
+      - "8888:8888"
+    environment:
+      - DISPLAY=:99
+    command: >
+      bash -c "Xvfb :99 -screen 0 1024x768x24 & 
+      pip install jupyterlab &&
+      jupyter lab --ip=0.0.0.0 --allow-root --no-browser"
