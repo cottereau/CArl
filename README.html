@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <title>CArl</title>
+            <style>
+/* From extension vscode.github */
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+.vscode-dark img[src$=\#gh-light-mode-only],
+.vscode-light img[src$=\#gh-dark-mode-only],
+.vscode-high-contrast:not(.vscode-high-contrast-light) img[src$=\#gh-light-mode-only],
+.vscode-high-contrast-light img[src$=\#gh-dark-mode-only] {
+	display: none;
+}
+
+</style>
+            <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex/dist/katex.min.css">
+<link href="https://cdn.jsdelivr.net/npm/katex-copytex@latest/dist/katex-copytex.min.css" rel="stylesheet" type="text/css">
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/Microsoft/vscode/extensions/markdown-language-features/media/markdown.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/Microsoft/vscode/extensions/markdown-language-features/media/highlight.css">
+<style>
+            body {
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe WPC', 'Segoe UI', system-ui, 'Ubuntu', 'Droid Sans', sans-serif;
+                font-size: 14px;
+                line-height: 1.6;
+            }
+        </style>
+        <style>
+.task-list-item {
+    list-style-type: none;
+}
+
+.task-list-item-checkbox {
+    margin-left: -20px;
+    vertical-align: middle;
+    pointer-events: none;
+}
+</style>
+<style>
+:root {
+  --color-note: #0969da;
+  --color-tip: #1a7f37;
+  --color-warning: #9a6700;
+  --color-severe: #bc4c00;
+  --color-caution: #d1242f;
+  --color-important: #8250df;
+}
+
+</style>
+<style>
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-note: #2f81f7;
+    --color-tip: #3fb950;
+    --color-warning: #d29922;
+    --color-severe: #db6d28;
+    --color-caution: #f85149;
+    --color-important: #a371f7;
+  }
+}
+
+</style>
+<style>
+.markdown-alert {
+  padding: 0.5rem 1rem;
+  margin-bottom: 16px;
+  color: inherit;
+  border-left: .25em solid #888;
+}
+
+.markdown-alert>:first-child {
+  margin-top: 0
+}
+
+.markdown-alert>:last-child {
+  margin-bottom: 0
+}
+
+.markdown-alert .markdown-alert-title {
+  display: flex;
+  font-weight: 500;
+  align-items: center;
+  line-height: 1
+}
+
+.markdown-alert .markdown-alert-title .octicon {
+  margin-right: 0.5rem;
+  display: inline-block;
+  overflow: visible !important;
+  vertical-align: text-bottom;
+  fill: currentColor;
+}
+
+.markdown-alert.markdown-alert-note {
+  border-left-color: var(--color-note);
+}
+
+.markdown-alert.markdown-alert-note .markdown-alert-title {
+  color: var(--color-note);
+}
+
+.markdown-alert.markdown-alert-important {
+  border-left-color: var(--color-important);
+}
+
+.markdown-alert.markdown-alert-important .markdown-alert-title {
+  color: var(--color-important);
+}
+
+.markdown-alert.markdown-alert-warning {
+  border-left-color: var(--color-warning);
+}
+
+.markdown-alert.markdown-alert-warning .markdown-alert-title {
+  color: var(--color-warning);
+}
+
+.markdown-alert.markdown-alert-tip {
+  border-left-color: var(--color-tip);
+}
+
+.markdown-alert.markdown-alert-tip .markdown-alert-title {
+  color: var(--color-tip);
+}
+
+.markdown-alert.markdown-alert-caution {
+  border-left-color: var(--color-caution);
+}
+
+.markdown-alert.markdown-alert-caution .markdown-alert-title {
+  color: var(--color-caution);
+}
+
+</style>
+        
+        </head>
+        <body class="vscode-body vscode-light">
+            <h1 id="carl">CArl</h1>
+<h2 id="presentation">PRESENTATION</h2>
+<p>This project is focused on the development of a software based on the <a href="https://www.sciencedirect.com/science/article/pii/S0045782508003630">Arlequin multi-model coupling method</a>. The main interest of this software is to allow, by its specific structure, the easy interfacing of different third-party softwares (developed and maintained outside of this project), and adapted to each of the models appearing in the coupling.</p>
+<p>This software is mainly developed at the laboratory <a href="https://lmps.ens-paris-saclay.fr/en">LMPS (Laboratoire Mécanique de Paris-Saclay)</a>, of which ancien MSSMat (Ecole Centrale Paris - CNRS) is now a part.</p>
+<ul>
+<li>contact : <a href="mailto:cottereau@lma.cnrs-mrs.fr">Regis Cottereau</a></li>
+<li>contributors (by order of first commit): R. Cottereau, C. Zaccardi, Y. Le Guennec, D. Neron, T. M. Schlittler, F. Gatti, G. Jacquet, C. Luo, S. Méo</li>
+</ul>
+<p>More detail on usage and examples can be found on the <a href="https://cottereau.github.io/CArl/">related help web page</a>.</p>
+<h2 id="c--mpi-implementation">C++ / MPI IMPLEMENTATION</h2>
+<p>The C++ / MPI implementation of the CArl software can be found in the directory <code>Cpp</code>. It is capable of interfacing with external solvers based on the <a href="http://www.mcs.anl.gov/petsc/">PETSc</a> toolkit (including the libMesh solvers, when compiled with PETSc support). Two solvers are available:</p>
+<ul>
+<li><strong>CArl-Static</strong>: stationary solution of a coupled system</li>
+<li><strong>CArl-Dynamic</strong>: time-dependent solution of a coupled system</li>
+</ul>
+<h3 id="requirements">REQUIREMENTS</h3>
+<p>The following third-party libraries are required:</p>
+<ol>
+<li><a href="https://cmake.org">CMake</a> (&gt;= 3.4.2)</li>
+<li><a href="http://www.boost.org">Boost</a> (&gt;= 1.66.0)</li>
+<li><a href="http://www.cgal.org">CGAL</a> (&gt;= 5.0), with the Core component</li>
+<li><a href="https://www.open-mpi.org">OpenMPI</a> (&gt;= 4.0)</li>
+<li><a href="https://www.hdfgroup.org/solutions/hdf5/">HDF5</a> — parallel (MPI-enabled) build required</li>
+<li><a href="http://www.mcs.anl.gov/petsc/">PETSc</a> (&gt;= 3.19), built with MPI and HDF5 support</li>
+<li><a href="https://libmesh.github.io">libMesh</a> (master branch), built with PETSc, HDF5, and TetGen support</li>
+</ol>
+<p>All libraries must be built with the same MPI implementation.</p>
+<h3 id="docker-based-installation-recommended">DOCKER-BASED INSTALLATION (recommended)</h3>
+<p>The recommended way to build and run CArl is via the provided Dockerfile, which automates the full dependency chain. The image is based on Ubuntu 24.04.</p>
+<h4 id="build-and-run">Build and run</h4>
+<pre><code class="language-bash">docker buildx build . -t carl -f carl_dyncoup.docker &amp;&amp; \
+  docker run --name carl -p 8880:8000 carl
+</code></pre>
+<h4 id="connect-to-the-container">Connect to the container</h4>
+<pre><code class="language-bash">docker <span class="hljs-built_in">exec</span> -it carl /bin/bash
+</code></pre>
+<p>CArl executables are available on the <code>PATH</code> inside the container under <code>/opt/CArl/build/bin/</code>.</p>
+<h3 id="manual-installation">MANUAL INSTALLATION</h3>
+<h4 id="1-system-dependencies-ubuntu-2404">1. System dependencies (Ubuntu 24.04)</h4>
+<pre><code class="language-bash">apt-get install -y build-essential cmake git ca-certificates gfortran \
+    libopenmpi-dev openmpi-bin libgmp-dev libmpfr-dev libcgal-dev \
+    libboost-all-dev autoconf autoconf-archive automake libtool m4 \
+    pkg-config libhdf5-openmpi-dev hdf5-tools
+</code></pre>
+<h4 id="2-petsc">2. PETSc</h4>
+<pre><code class="language-bash">git <span class="hljs-built_in">clone</span> -b release https://gitlab.com/petsc/petsc.git <span class="hljs-variable">$PETSC_DIR</span>
+<span class="hljs-built_in">cd</span> <span class="hljs-variable">$PETSC_DIR</span>
+./configure \
+  --with-debugging=0 \
+  --with-shared-libraries=1 \
+  --with-cc=mpicc --with-cxx=mpicxx --with-fc=mpif90 \
+  --download-fblaslapack=1 \
+  --download-metis=1 --download-parmetis=1 \
+  --with-hdf5=1 --with-hdf5-dir=<span class="hljs-variable">$HDF5_DIR</span> \
+  --COPTFLAGS=<span class="hljs-string">&quot;-O3&quot;</span> --CXXOPTFLAGS=<span class="hljs-string">&quot;-O3&quot;</span> --FOPTFLAGS=<span class="hljs-string">&quot;-O3&quot;</span>
+make -j$(<span class="hljs-built_in">nproc</span>) all
+</code></pre>
+<h4 id="3-libmesh">3. libMesh</h4>
+<p>libMesh must be cloned into a <strong>separate source directory</strong> from its install prefix:</p>
+<pre><code class="language-bash">git <span class="hljs-built_in">clone</span> https://github.com/libMesh/libmesh.git libmesh-src
+<span class="hljs-built_in">cd</span> libmesh-src
+git submodule update --init --recursive
+./bootstrap
+./configure \
+  --prefix=<span class="hljs-variable">$LIBMESH_DIR</span> \
+  --with-methods=<span class="hljs-string">&quot;opt&quot;</span> \
+  --enable-shared \
+  --with-mpi=/usr \
+  --with-boost=<span class="hljs-variable">$BOOST_ROOT</span> \
+  --with-hdf5=<span class="hljs-variable">$HDF5_DIR</span> --enable-hdf5 \
+  --enable-tetgen \
+  PETSC_DIR=<span class="hljs-variable">$PETSC_DIR</span> PETSC_ARCH=<span class="hljs-variable">$PETSC_ARCH</span> \
+  CC=mpicc CXX=mpicxx FC=mpif90 F77=mpif77
+make -j$(<span class="hljs-built_in">nproc</span>) &amp;&amp; make install
+</code></pre>
+<h4 id="4-carl">4. CArl</h4>
+<pre><code class="language-bash">git <span class="hljs-built_in">clone</span> --branch dyncoup https://github.com/cottereau/CArl.git
+<span class="hljs-built_in">cd</span> CArl
+<span class="hljs-built_in">mkdir</span> build &amp;&amp; <span class="hljs-built_in">cd</span> build
+cmake ../Cpp \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=mpicc \
+  -DCMAKE_CXX_COMPILER=mpicxx \
+  -DPETSC_DIR=<span class="hljs-variable">$PETSC_DIR</span> \
+  -DPETSC_ARCH=<span class="hljs-variable">$PETSC_ARCH</span> \
+  -DLIBMESH_DIR=<span class="hljs-variable">$LIBMESH_DIR</span> \
+  -DBOOST_ROOT=<span class="hljs-variable">$BOOST_ROOT</span> \
+  -DCGAL_DIR=/usr/lib/x86_64-linux-gnu/cmake/CGAL \
+  -DHDF5_ROOT=<span class="hljs-variable">$HDF5_DIR</span> \
+  -DHDF5_PREFER_PARALLEL=ON \
+  -DMPI_HOME=/usr
+make -j$(<span class="hljs-built_in">nproc</span>)
+</code></pre>
+<h3 id="source-code-patches">SOURCE CODE PATCHES</h3>
+<p>The <code>dyncoup</code> branch requires the following patches to compile against current versions of libMesh and PETSc. These are already applied in the repository:</p>
+<ul>
+<li><code>Cpp/src/include/common_functions.h</code>: <code>reduced_system_init()</code> rewritten to use the modern <code>System::add_variables()</code> API (replaces the removed <code>DofMap::add_variable_group()</code>).</li>
+<li><code>Cpp/CMakeLists.txt</code>: added <code>link_directories</code> for libMesh and PETSc library paths, and explicit linking of <code>mesh_opt</code>, <code>timpi_opt</code>, and <code>petsc</code> to all targets.</li>
+<li><code>Cpp/src/include/mesh_intersection_methods.h</code>: added <code>#include &quot;libmesh/tetgen_mesh_interface.h&quot;</code>.</li>
+</ul>
+<h3 id="tested-configuration">TESTED CONFIGURATION</h3>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Version</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>OS</td>
+<td>Ubuntu 24.04</td>
+</tr>
+<tr>
+<td>Compiler</td>
+<td>GCC 13 + OpenMPI</td>
+</tr>
+<tr>
+<td>PETSc</td>
+<td>latest release branch</td>
+</tr>
+<tr>
+<td>libMesh</td>
+<td>master branch</td>
+</tr>
+<tr>
+<td>CGAL</td>
+<td>5.6</td>
+</tr>
+<tr>
+<td>Boost</td>
+<td>1.83.0</td>
+</tr>
+<tr>
+<td>HDF5</td>
+<td>parallel (openmpi)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="references">REFERENCES</h2>
+<p>Original references for the Arlequin method:</p>
+<ol>
+<li>H. Ben Dhia. Multiscale mechanical problems: the Arlequin method, <em>Comptes Rendus de l'Academie des Sciences - Series IIB 326</em> (1998), pp. 899-904.</li>
+<li>H. Ben Dhia, G. Rateau. The Arlequin method as a flexible engineering design tool, <em>Int. J. Numer. Meths. Engr.</em> 62 (2005), pp. 1442-1462.</li>
+</ol>
+<p>A list of scientific papers that make use of the CArl software can be found in <a href="references.rtf">references.rtf</a>.</p>
+
+            <script async src="https://cdn.jsdelivr.net/npm/katex-copytex@latest/dist/katex-copytex.min.js"></script>
+            
+        </body>
+        </html>
