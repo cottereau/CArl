@@ -1026,6 +1026,296 @@ void update_dynamic_rhs(libMesh::EquationSystems& es,
 
   return;
 }
+
+
+// --- Time_Mono dynamic scheme (R. Ruyssen) ------------------------------------
+// Assembles the mass, damping and stiffness matrices of a libMesh::NewmarkSystem
+// named "Dynamic".  The damping matrix is allocated and zeroed but never filled:
+// the Time_Mono scheme is undamped, and NewmarkSystem::compute_matrix() still
+// needs "damping" to exist with the right sparsity pattern.
+void assemble_matrices_dynamic_with_weight(  libMesh::EquationSystems& es,
+                          const std::string& system_name,
+                          weight_parameter_function& weight_mask,
+                          WeightFunctionSystemType system_type)
+{
+  // It is a good idea to make sure we are assembling
+    // the proper system.
+  libmesh_assert_equal_to(system_name, "Dynamic");
+
+  libMesh::PerfLog perf_log ("Matrix Assembly (Homogeneous elasticity dynamic)",MASTER_bPerfLog_assemble_fem);
+
+  perf_log.push("Preamble");
+
+  // Get a constant reference to the mesh object.
+  const libMesh::MeshBase& mesh = es.get_mesh();
+
+  // The dimension that we are running.
+  const unsigned int dim = mesh.mesh_dimension();
+
+  // - Set up physical properties system ------------------------------------
+  libMesh::ExplicitSystem& physical_param_system = es.get_system<libMesh::ExplicitSystem>("PhysicalConstants");
+  const unsigned int rho_var = physical_param_system.variable_number ("rho");
+  const unsigned int young_var = physical_param_system.variable_number ("E");
+  const unsigned int mu_var = physical_param_system.variable_number ("mu");
+
+  const libMesh::DofMap& physical_dof_map = physical_param_system.get_dof_map();
+  std::vector<libMesh::dof_id_type> physical_dof_indices_var;
+
+  // The DoF and values of the physical system
+  const libMesh::Elem*  phys_elem   = *(mesh.active_local_elements_begin());
+  
+  physical_dof_map.dof_indices(phys_elem, physical_dof_indices_var, rho_var);
+  libMesh::Number localRho = physical_param_system.current_solution(physical_dof_indices_var[0]);
+  
+  physical_dof_map.dof_indices(phys_elem, physical_dof_indices_var, young_var);
+  libMesh::Number localE = physical_param_system.current_solution(physical_dof_indices_var[0]);
+
+  physical_dof_map.dof_indices(phys_elem, physical_dof_indices_var, mu_var);
+  libMesh::Number localMu = physical_param_system.current_solution(physical_dof_indices_var[0]);
+
+  // - Set up dynamic system ---------------------------------------------
+  // Get a reference to our system.
+  libMesh::NewmarkSystem& system = es.get_system<libMesh::NewmarkSystem>("Dynamic");
+
+  const unsigned int n_components = 3;
+  const unsigned int u_var = system.variable_number ("u");
+  const unsigned int v_var = system.variable_number ("v");
+  const unsigned int w_var = system.variable_number ("w");
+
+  // A reference to the DofMap object for this system.  The DofMap
+    // object handles the index translation from node and element numbers
+    // to degree of freedom numbers.
+  const libMesh::DofMap& dof_map = system.get_dof_map();
+
+  // Get a constant reference to the Finite Element type
+  libMesh::FEType fe_type = dof_map.variable_type(u_var);
+
+  //**************************
+  // Ajouts par rapport à la fonction d'assemblage statigue
+  // à partir du second example dynamique donné par libmesh.
+
+  // In here, we will add the element matrices to the
+  // @e additional matrices "stiffness_mass" and "damping"
+  // and the additional vector "force", not to the members
+  // "matrix" and "rhs".  Therefore, get writable
+  // references to them.
+  libMesh::SparseMatrix<libMesh::Number> & stiffness = system.get_matrix("stiffness");
+  libMesh::SparseMatrix<libMesh::Number> & damping   = system.get_matrix("damping");
+  libMesh::SparseMatrix<libMesh::Number> & mass      = system.get_matrix("mass");
+  
+  // Some solver packages (PETSc) are especially picky about
+  // allocating sparsity structure and truly assigning values
+  // to this structure.  Namely, matrix additions, as performed
+  // later, exhibit acceptable performance only for identical
+  // sparsity structures.  Therefore, explicitly zero the
+  // values in the collective matrix, so that matrix additions
+  // encounter identical sparsity structures.
+  libMesh::SparseMatrix<libMesh::Number> & matrix = *system.matrix;
+  //libMesh::DenseMatrix<libMesh::Number> zero_matrix;
+  //**************************
+
+  // Set up pointers to FEBase's of dimension dim and FE type fe_type
+  // -> 3D elements
+  std::unique_ptr<libMesh::FEBase> fe (libMesh::FEBase::build(dim, fe_type));
+  libMesh::QGauss qrule (dim, fe_type.default_quadrature_order()); // Gauss quadrature
+  fe->attach_quadrature_rule (&qrule); // Tell the finite element object to use our quadrature rule.
+
+  // -> Faces
+  std::unique_ptr<libMesh::FEBase> fe_face (libMesh::FEBase::build(dim, fe_type));
+  libMesh::QGauss qface(dim-1, fe_type.default_quadrature_order());
+  fe_face->attach_quadrature_rule (&qface);
+  
+  // Jacobian
+  const std::vector<libMesh::Real>& JxW = fe->get_JxW(); // The element Jacobian * quadrature weight at each integration point.
+  
+  // The element shape functions evaluated at the quadrature points.
+    const std::vector<std::vector<libMesh::Real> >& phi = fe->get_phi();
+
+  // The element shape function gradients evaluated at the quadrature
+    // points.
+  const std::vector<std::vector<libMesh::RealGradient> >& dphi = fe->get_dphi();
+
+  // Quadrature points
+  const std::vector<libMesh::Point>& qp_points = fe->get_xyz();
+  
+  // Weights for the Arlequin method
+  double weight_alpha = 1;
+
+  // The element mass, damping and stiffness matrices
+    // and the element contribution to the rhs.
+    libMesh::DenseMatrix<libMesh::Number> Ke, Ce, Me;
+
+  libMesh::DenseSubMatrix<libMesh::Number>
+  Muu(Me), Muv(Me), Muw(Me),
+  Mvu(Me), Mvv(Me), Mvw(Me),
+  Mwu(Me), Mwv(Me), Mww(Me);
+
+  libMesh::DenseSubMatrix<libMesh::Number>
+  Kuu(Ke), Kuv(Ke), Kuw(Ke),
+  Kvu(Ke), Kvv(Ke), Kvw(Ke),
+  Kwu(Ke), Kwv(Ke), Kww(Ke);
+
+  libMesh::DenseSubMatrix<libMesh::Number>
+  Cuu(Ce), Cuv(Ce), Cuw(Ce),
+  Cvu(Ce), Cvv(Ce), Cvw(Ce),
+  Cwu(Ce), Cwv(Ce), Cww(Ce);
+
+  std::vector<libMesh::dof_id_type> dof_indices;
+  std::vector<libMesh::dof_id_type> dof_indices_u;
+  std::vector<libMesh::dof_id_type> dof_indices_v;
+  std::vector<libMesh::dof_id_type> dof_indices_w;
+
+  libMesh::MeshBase::const_element_iterator el = mesh.active_local_elements_begin();
+  const libMesh::MeshBase::const_element_iterator end_el = mesh.active_local_elements_end();
+
+  perf_log.pop("Preamble");
+
+  // For each element
+  for ( ; el != end_el; ++el)
+  {
+    // Get its pointer
+    const libMesh::Elem* elem = *el;
+
+    perf_log.push("Define DoF");
+    // The total DoF indices, and those associated to each variable
+    dof_map.dof_indices (elem, dof_indices);
+    dof_map.dof_indices (elem, dof_indices_u, u_var);
+    dof_map.dof_indices (elem, dof_indices_v, v_var);
+    dof_map.dof_indices (elem, dof_indices_w, w_var);
+
+    const unsigned int n_dofs   = dof_indices.size();
+    const unsigned int n_u_dofs = dof_indices_u.size();
+    const unsigned int n_v_dofs = dof_indices_v.size();
+    const unsigned int n_w_dofs = dof_indices_w.size();
+
+    perf_log.pop("Define DoF");
+    
+    // Restart the FE to the "geometry" of the element
+    // -> Determines quadrature points, shape functions ...
+    // !!! User can change the points to be used (can use other mesh's points
+    //    instead of the quadrature points)
+    fe->reinit (elem);
+
+    perf_log.push("Matrix manipulations");
+    Me.resize (n_dofs, n_dofs);
+    Ke.resize (n_dofs, n_dofs);
+    Ce.resize (n_dofs, n_dofs);
+
+    Me.zero();
+    Ke.zero();
+    Ce.zero();
+    
+    // Set the positions of the sub-matrices
+    // Mass matrix
+    Muu.reposition (u_var*n_u_dofs, u_var*n_u_dofs, n_u_dofs, n_u_dofs);
+    Muv.reposition (u_var*n_u_dofs, v_var*n_u_dofs, n_u_dofs, n_v_dofs);
+    Muw.reposition (u_var*n_u_dofs, w_var*n_u_dofs, n_u_dofs, n_w_dofs);
+
+    Mvu.reposition (v_var*n_u_dofs, u_var*n_u_dofs, n_v_dofs, n_u_dofs);
+    Mvv.reposition (v_var*n_u_dofs, v_var*n_u_dofs, n_v_dofs, n_v_dofs);
+    Mvw.reposition (v_var*n_u_dofs, w_var*n_u_dofs, n_v_dofs, n_w_dofs);
+
+    Mwu.reposition (w_var*n_u_dofs, u_var*n_u_dofs, n_w_dofs, n_u_dofs);
+    Mwv.reposition (w_var*n_u_dofs, v_var*n_u_dofs, n_w_dofs, n_v_dofs);
+    Mww.reposition (w_var*n_u_dofs, w_var*n_u_dofs, n_w_dofs, n_w_dofs);
+
+    // Rigidity matrix
+    Kuu.reposition (u_var*n_u_dofs, u_var*n_u_dofs, n_u_dofs, n_u_dofs);
+    Kuv.reposition (u_var*n_u_dofs, v_var*n_u_dofs, n_u_dofs, n_v_dofs);
+    Kuw.reposition (u_var*n_u_dofs, w_var*n_u_dofs, n_u_dofs, n_w_dofs);
+
+    Kvu.reposition (v_var*n_u_dofs, u_var*n_u_dofs, n_v_dofs, n_u_dofs);
+    Kvv.reposition (v_var*n_u_dofs, v_var*n_u_dofs, n_v_dofs, n_v_dofs);
+    Kvw.reposition (v_var*n_u_dofs, w_var*n_u_dofs, n_v_dofs, n_w_dofs);
+
+    Kwu.reposition (w_var*n_u_dofs, u_var*n_u_dofs, n_w_dofs, n_u_dofs);
+    Kwv.reposition (w_var*n_u_dofs, v_var*n_u_dofs, n_w_dofs, n_v_dofs);
+    Kww.reposition (w_var*n_u_dofs, w_var*n_u_dofs, n_w_dofs, n_w_dofs);
+
+    // Damping matrix
+    /*
+    Cuu.reposition (u_var*n_u_dofs, u_var*n_u_dofs, n_u_dofs, n_u_dofs);
+    Cuv.reposition (u_var*n_u_dofs, v_var*n_u_dofs, n_u_dofs, n_v_dofs);
+    Cuw.reposition (u_var*n_u_dofs, w_var*n_u_dofs, n_u_dofs, n_w_dofs);
+
+    Cvu.reposition (v_var*n_u_dofs, u_var*n_u_dofs, n_v_dofs, n_u_dofs);
+    Cvv.reposition (v_var*n_u_dofs, v_var*n_u_dofs, n_v_dofs, n_v_dofs);
+    Cvw.reposition (v_var*n_u_dofs, w_var*n_u_dofs, n_v_dofs, n_w_dofs);
+
+    Cwu.reposition (w_var*n_u_dofs, u_var*n_u_dofs, n_w_dofs, n_u_dofs);
+    Cwv.reposition (w_var*n_u_dofs, v_var*n_u_dofs, n_w_dofs, n_v_dofs);
+    Cww.reposition (w_var*n_u_dofs, w_var*n_u_dofs, n_w_dofs, n_w_dofs);
+    */
+
+    perf_log.push("Matrix manipulations");
+
+    // For each quadrature point determinate the sub-matrices elements
+    for (unsigned int qp=0; qp<qrule.n_points(); qp++)
+    {
+      perf_log.pop("Rigidity","Matrix element calculations");
+      weight_alpha = weight_mask.get_alpha(qp_points[qp],system_type);
+
+      // Mass matrix
+      Update_SubM(Muu, qp, phi, dim, n_u_dofs, n_u_dofs, JxW, localRho*weight_alpha);
+      Update_SubM(Mvv, qp, phi, dim, n_u_dofs, n_u_dofs, JxW, localRho*weight_alpha);
+      Update_SubM(Mww, qp, phi, dim, n_u_dofs, n_u_dofs, JxW, localRho*weight_alpha);
+
+      // Rigidity matrix
+      Update_SubK_isotropic(Kuu, qp, 0, 0, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
+      Update_SubK_isotropic(Kuv, qp, 0, 1, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
+      Update_SubK_isotropic(Kuw, qp, 0, 2, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
+
+      Update_SubK_isotropic(Kvu, qp, 1, 0, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
+      Update_SubK_isotropic(Kvv, qp, 1, 1, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
+      Update_SubK_isotropic(Kvw, qp, 1, 2, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
+
+      Update_SubK_isotropic(Kwu, qp, 2, 0, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
+      Update_SubK_isotropic(Kwv, qp, 2, 1, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
+      Update_SubK_isotropic(Kww, qp, 2, 2, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
+
+      // Damping matrix
+      /*
+      Update_SubC(Cuu, qp, phi, n_u_dofs, JxW, 0, weight_alpha);
+      Update_SubC(Cuv, qp, phi, n_u_dofs, JxW, 0, weight_alpha);
+      Update_SubC(Cuw, qp, phi, n_u_dofs, JxW, 0, weight_alpha);
+      
+      Update_SubC(Cvu, qp, phi, n_u_dofs, JxW, 0, weight_alpha);
+      Update_SubC(Cvv, qp, phi, n_u_dofs, JxW, 0, weight_alpha);
+      Update_SubC(Cvw, qp, phi, n_u_dofs, JxW, 0, weight_alpha);
+      
+      Update_SubC(Cwu, qp, phi, n_u_dofs, JxW, 0, weight_alpha);
+      Update_SubC(Cwv, qp, phi, n_u_dofs, JxW, 0, weight_alpha);
+      Update_SubC(Cww, qp, phi, n_u_dofs, JxW, 0, weight_alpha);
+      */
+    
+      perf_log.pop("Rigidity","Matrix element calculations");
+    }
+    
+    // Apply constraints
+    perf_log.push("Constraints","Matrix element calculations");
+    dof_map.constrain_element_matrix(Me, dof_indices);
+    dof_map.constrain_element_matrix(Ke, dof_indices);
+    dof_map.constrain_element_matrix(Ce, dof_indices);
+    perf_log.pop("Constraints","Matrix element calculations");
+
+    perf_log.push("Adding elements");
+    //system.matrix->add_matrix (Me, dof_indices);
+    //system.matrix->add_matrix (Ke, dof_indices);
+    //system.matrix->add_matrix (Ce, dof_indices);
+    mass.add_matrix        (Me, dof_indices);
+    damping.add_matrix     (Ce, dof_indices);
+        stiffness.add_matrix   (Ke, dof_indices);
+        perf_log.pop("Adding elements");
+    
+  }
+
+  //system.matrix->close();
+  mass.close();
+  damping.close();
+  stiffness.close();
+
+}
+
 /* Local Variables:                                                        */
 /* mode: c                                                                 */
 /* show-trailing-whitespace: t                                             */

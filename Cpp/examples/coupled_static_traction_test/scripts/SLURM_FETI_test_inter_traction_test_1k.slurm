@@ -22,4 +22,4 @@ cd ${SLURM_SUBMIT_DIR}
 
 mkdir -p ./intersection/output/inter_1k
 
-srun -np 4 $CARLBUILD/CArl_build_intersections -i ./intersection/inter_traction_test_1k.txt
+srun -n 4 $CARLBUILD/CArl_build_intersections -i ./intersection/inter_traction_test_1k.txt

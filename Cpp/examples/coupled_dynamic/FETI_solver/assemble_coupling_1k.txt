@@ -1,10 +1,10 @@
 ### Coupling matrices assembly parameters
 # - Model meshes
-MeshA ../examples/coupled_traction_test/meshes/test_brick_A_1k.msh
-MeshB ../examples/coupled_traction_test/meshes/test_brick_B_1k.msh
+MeshA ../examples/coupled_static_traction_test/meshes/test_brick_A_1k.msh
+MeshB ../examples/coupled_static_traction_test/meshes/test_brick_B_1k.msh
 
 # - Intersection meshes and table files
-InterBase ../examples/coupled_traction_test/intersection/output/inter_1k/inter
+InterBase ../examples/coupled_static_traction_test/intersection/output/inter_1k/inter
 
 ### Coupling parameters
 # - Coupling region width (same unit as the meshes)
@@ -14,4 +14,4 @@ CouplingWidth 0.5
 CouplingRigidity 2e5
 
 # - Output folder path
-OutputFolder ../examples/coupled_traction_test/FETI_solver/brick_traction_1k/coupling_matrices
+OutputFolder ../examples/coupled_static_traction_test/FETI_solver/brick_traction_1k/coupling_matrices

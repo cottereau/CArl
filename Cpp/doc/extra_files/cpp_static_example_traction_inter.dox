@@ -4,25 +4,25 @@
 
 Before solving the coupled system we have to assemble the coupling matrices - and before doing this, we have to find the intersections between the meshes `test_brick_A_1k.msh` and `test_brick_B_1k.msh`, inside the coupling region defined by `test_brick_C.msh`. This can be done by either submiting the file `scripts/PBS_FETI_test_inter_traction_test_1k.pbs`, if using a PBS scheduler, or by launching the `scripts/LOCAL_FETI_test_inter_traction_test_1k.sh` script, if running locally.
 
-In either case, the `CArl_build_intersections` will be executed using 4 processors, and using the file `examples/coupled_traction_test/intersection/inter_traction_test_1k.txt` for the input parameters.
+In either case, the `CArl_build_intersections` will be executed using 4 processors, and using the file `examples/coupled_static_traction_test/intersection/inter_traction_test_1k.txt` for the input parameters.
 
-    mpirun -np 4 ./CArl_build_intersections -i examples/coupled_traction_test/intersection/inter_traction_test_1k.txt
+    mpirun -np 4 ./CArl_build_intersections -i examples/coupled_static_traction_test/intersection/inter_traction_test_1k.txt
 
 This program also creates the restricted meshes of the two models. These meshes contain only the elements of the model meshes that intersect the coupling region, and are a by-product of the intersection search. They are used for two reasons: they can be used to better distribute the work during the assembly of the coupling matrices, and, in general, the restriction of the `Macro` / `A` model mesh is used as the mediator space between the models.
 
 \section traction_example_inter_i Input
 
-File: `examples/coupled_traction_test/intersection/inter_traction_test_1k.txt`: 
+File: `examples/coupled_static_traction_test/intersection/inter_traction_test_1k.txt`: 
 
 	### Required parameters
 	# - Mesh files
-	MeshA examples/coupled_traction_test/meshes/test_brick_A_1k.msh
-	MeshB examples/coupled_traction_test/meshes/test_brick_B_1k.msh
-	MeshC examples/coupled_traction_test/meshes/test_brick_C.msh
+	MeshA examples/coupled_static_traction_test/meshes/test_brick_A_1k.msh
+	MeshB examples/coupled_static_traction_test/meshes/test_brick_B_1k.msh
+	MeshC examples/coupled_static_traction_test/meshes/test_brick_C.msh
 
 	### Optional parameters
 	# - Output filename base
-	OutputBase examples/coupled_traction_test/intersection/output/inter_1k/inter
+	OutputBase examples/coupled_static_traction_test/intersection/output/inter_1k/inter
 
 	# - Meshing algorithm choice
 	MeshingMethod CGAL
@@ -48,7 +48,7 @@ Input file parameters:
 
 \section traction_example_inter_o Output
 
-After building the intersections, the following files will be created at the `examples/coupled_traction_test/intersection/output/inter_1k` folder:
+After building the intersections, the following files will be created at the `examples/coupled_static_traction_test/intersection/output/inter_1k` folder:
 
  - "Restricted" meshes. Meshes containing the elements of the system meshes that intersect the coupling region.
 

@@ -12,9 +12,10 @@ namespace carl
 {
 
 enum ClusterSchedulerType {
-	LOCAL = 0, // No scheduler present, will use carl::exec_command
+	LOCAL = 0, /*!< No scheduler present, will use carl::exec_command */
 	PBS = 1, // PBS / Torque
-	SLURM = 2, // SLURM, not implemented right now
+	SLURM = 2, // SLURM
+	NONE = 999 //No cluster need
 };
 
 
@@ -63,6 +64,20 @@ enum SearchMethod
 enum RBModesSystem {
 	MACRO = 0,
 	MICRO = 1
+};
+// [DYN]
+enum ForcePrepareMethod{
+  MODAL_SINUS = 0,
+  MODAL_CONSTANT = 1,
+  MODAL_LINEAR = 2,
+  MODAL_PRODUCT = 3,
+
+};
+// [DYN]
+enum ForceInterpolationMethod{
+	OFF = 0,
+	LINEAR = 1,
+	NEAREST = 2,
 };
 }
 

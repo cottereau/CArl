@@ -89,9 +89,9 @@ int main(int argc, char** argv) {
 	// Export it (finallly!)
 	feti_op.export_coupled_solution(input_params.output_folder);
 
-	// Modification apportée au code de Thiago pour le script suivant
 	// --- Launch the "Time_Mono_iterate_finish.sh" script --- ONLY ON THE FIRST PROC!
-	if(WorldComm.rank() == 0)
+	// Only when this solve is a step of a Time_Mono time loop.
+	if(WorldComm.rank() == 0 && !input_params.scratch_folder_path_time_mono.empty())
 	{
 		std::string iter_script_command = ". " + input_params.scratch_folder_path_time_mono + "/Time_Mono_iterate_finish.sh";
 		if(input_params.scheduler == carl::ClusterSchedulerType::LOCAL)

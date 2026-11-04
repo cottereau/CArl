@@ -1,6 +1,8 @@
 services:
   carl-fea:
-    build: .
+    build:
+      context: .
+      dockerfile: carl_dyncoup.docker
     volumes:
       - .:/home/jovyan/work
     ports:

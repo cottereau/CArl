@@ -31,8 +31,9 @@ void get_input_params(GetPot& field_parser,
 		else
 			homemade_error_msg("Invalid scheduler type!");
 	} else {
-		homemade_error_msg("Missing the scheduler type!");
-	}		
+		// No scheduler given: nothing is chained from this program.
+		input_params.scheduler = carl::ClusterSchedulerType::NONE;
+	}
 
 	if (field_parser.search(1, "ScratchFolderPath")) {
 		input_params.scratch_folder_path = field_parser.next(
@@ -41,11 +42,12 @@ void get_input_params(GetPot& field_parser,
 		homemade_error_msg("Missing the external scratch folder path!");
 	}
 
+	// Optional: only set when this solve is a step of a Time_Mono time loop.
 	if (field_parser.search(1, "ScratchFolderPathTimeMono")) {
 		input_params.scratch_folder_path_time_mono = field_parser.next(
 				input_params.scratch_folder_path_time_mono);
 	} else {
-		homemade_error_msg("Missing the external scratch folder path for Time_Mono!");
+		input_params.scratch_folder_path_time_mono = "";
 	}
 
 	if (field_parser.search(1,"UseRigidBodyModesB"))

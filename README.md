@@ -56,7 +56,7 @@ The following third-party libraries are required. All are installed automaticall
 ![Docker](https://img.shields.io/badge/docker-recommended-2496ED?logo=docker&logoColor=white)
 ![Status](https://img.shields.io/badge/status-under%20development-orange)
 
-The recommended way to build and run CArl is via the provided Dockerfile `carl_dyncoup.dockerfile`, included in the repository. The image is based on **Ubuntu 24.04** and builds the full dependency chain automatically.
+The recommended way to build and run CArl is via the provided Dockerfile `carl_dyncoup.docker`, included in the repository. The image is based on **Ubuntu 24.04** and builds the full dependency chain automatically.
 
 ### Quick start
 

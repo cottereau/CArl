@@ -1,8 +1,7 @@
 project( Ext_Solver_CArl )
 
 # --- Check the CMake version
-#cmake_minimum_required(VERSION 2.8.8)
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.10...3.31)
 #if("${CMAKE_MAJOR_VERSION}.${CMAKE_MINOR_VERSION}" VERSION_GREATER 2.8)
 #  if("${CMAKE_MAJOR_VERSION}.${CMAKE_MINOR_VERSION}.${CMAKE_PATCH_VERSION}" VERSION_GREATER 2.8.8)
 #    cmake_policy(VERSION 2.8.8)
@@ -96,11 +95,7 @@ set ( COUPLING_MATRIX_DIR               ${COMMON_SRC_DIR}/coupling_matrix )
 set ( PETSC_MATRIX_OPERATIONS_DIR       ${COMMON_SRC_DIR}/PETSC_matrix_operations )
 set ( MISC_DIR                          ${COMMON_SRC_DIR}/misc )
 
-########### AJOUT ###########
-set ( GC_DIR                          ${COMMON_SRC_DIR}/GC )
-set ( TIME_MONO_DIR                   ${COMMON_SRC_DIR}/Time_Mono )
-########### AJOUT ###########
-
+set ( TIME_MONO_DIR                     ${COMMON_SRC_DIR}/Time_Mono )
 
 set ( EXT_LIBMESH_SOLVER_DIR            ${EXEC_SRC_DIR}/ext_solver_libmesh )
 set ( COMMON_EXT_LIBMESH_SOLVER_DIR     ${EXT_LIBMESH_SOLVER_DIR}/ext_solver_libmesh_common )
@@ -116,20 +111,15 @@ file ( GLOB COUPLING_MATRIX_SOURCES         "${COUPLING_MATRIX_DIR}/*.cpp" )
 file ( GLOB PETSC_MATRIX_OPERATIONS_SOURCES "${PETSC_MATRIX_OPERATIONS_DIR}/*.cpp" )
 file ( GLOB MISC_SOURCES                    "${MISC_DIR}/*.cpp" )
 
-########### AJOUT ###########
-file ( GLOB GC_SOURCES                    "${GC_DIR}/*.cpp" )
-file ( GLOB TIME_MONO_SOURCES             "${TIME_MONO_DIR}/*.cpp" )
-########### AJOUT ###########
-
+file ( GLOB TIME_MONO_SOURCES               "${TIME_MONO_DIR}/*.cpp" )
 
 # Source files - CArl execs.
 set  ( CARL_INTER_EXEC        ${EXEC_SRC_DIR}/CArl_build_intersections/CArl_build_intersections.cpp )
 file ( GLOB CARL_TOOLS_EXECS  "${EXEC_SRC_DIR}/CArl_tools/*.cpp" )
 file ( GLOB CARL_FETI_EXECS   "${EXEC_SRC_DIR}/CArl_FETI/*.cpp" )
-
-########### AJOUT ###########
-file ( GLOB CARL_TIME_MONO_EXECS   "${EXEC_SRC_DIR}/CArl_Time_Mono/*.cpp" )
-########### AJOUT ###########
+file ( GLOB CARL_DYN_EXECS    "${EXEC_SRC_DIR}/CArl_dyn/*.cpp" )
+file ( GLOB CARL_INTERPO_EXECS "${EXEC_SRC_DIR}/CArl_build_interpolation/*.cpp" )
+file ( GLOB CARL_TIME_MONO_EXECS "${EXEC_SRC_DIR}/CArl_Time_Mono/*.cpp" )
 
 # Source files - external solvers (libMesh)
 file ( GLOB LIBMESH_EXT_EXECS "${EXT_LIBMESH_SOLVER_DIR}/*.cpp" )
@@ -147,9 +137,7 @@ add_library( COUPLING_MATRIX_OBJS OBJECT                ${COUPLING_MATRIX_SOURCE
 add_library( PETSC_MATRIX_OPERATIONS_OBJS OBJECT        ${PETSC_MATRIX_OPERATIONS_SOURCES} )
 add_library( COMMON_EXT_LIBMESH_SOLVER_OBJS OBJECT      ${LIBMESH_EXT_COMMON})
 
-########### AJOUT ###########
-add_library( TIME_MONO_OBJS OBJECT                    ${TIME_MONO_SOURCES} )
-########### AJOUT ########### 
+add_library( TIME_MONO_OBJS OBJECT                      ${TIME_MONO_SOURCES} )
 
 # --- Set CArl executables
 add_executable( CArl_build_intersections  ${CARL_INTER_EXEC}
@@ -159,6 +147,28 @@ add_executable( CArl_build_intersections  ${CARL_INTER_EXEC}
 #add_to_cached_list( CGAL_EXECUTABLE_TARGETS CArl_build_intersections )
 #target_link_libraries(CArl_build_intersections ${CGAL_LIBRARIES} ${BOOST_LIBRARIES} ${CGAL_3RD_PARTY_LIBRARIES} )
 target_link_libraries(CArl_build_intersections CGAL::CGAL CGAL::CGAL_Core ${Boost_LIBRARIES})
+
+foreach( CArl_interpo_source_file ${CARL_INTERPO_EXECS} )
+    string ( REPLACE ".cpp" "" full_CArl_interpo_exec_name ${CArl_interpo_source_file} )
+    string ( REPLACE "${CMAKE_CURRENT_LIST_DIR}/${EXEC_SRC_DIR}/CArl_build_interpolation/" "" CArl_interpo_exec_name ${full_CArl_interpo_exec_name} )
+    add_executable ( ${CArl_interpo_exec_name} ${CArl_interpo_source_file}
+                     $<TARGET_OBJECTS:CARL_PARSERS_OBJS> $<TARGET_OBJECTS:COMMON_OBJS>
+                     $<TARGET_OBJECTS:PETSC_MATRIX_OPERATIONS_OBJS> $<TARGET_OBJECTS:MISC_OBJS>
+                     $<TARGET_OBJECTS:COMMON_EXT_LIBMESH_SOLVER_OBJS> )
+    target_link_libraries( ${CArl_interpo_exec_name} CGAL::CGAL CGAL::CGAL_Core ${Boost_LIBRARIES} )
+
+endforeach( CArl_interpo_source_file ${CARL_INTERPO_EXECS} )
+
+foreach( CArl_dyn_source_file ${CARL_DYN_EXECS} )
+    string ( REPLACE ".cpp" "" full_CArl_dyn_exec_name ${CArl_dyn_source_file} )
+    string ( REPLACE "${CMAKE_CURRENT_LIST_DIR}/${EXEC_SRC_DIR}/CArl_dyn/" "" CArl_dyn_exec_name ${full_CArl_dyn_exec_name} )
+    add_executable ( ${CArl_dyn_exec_name} ${CArl_dyn_source_file}
+                     $<TARGET_OBJECTS:CARL_PARSERS_OBJS> $<TARGET_OBJECTS:COMMON_OBJS>
+                     $<TARGET_OBJECTS:FETI_OBJS> $<TARGET_OBJECTS:MISC_OBJS>
+                     $<TARGET_OBJECTS:COUPLING_MATRIX_OBJS> $<TARGET_OBJECTS:PETSC_MATRIX_OPERATIONS_OBJS> )
+    target_link_libraries( ${CArl_dyn_exec_name} CGAL::CGAL CGAL::CGAL_Core ${Boost_LIBRARIES} )
+
+endforeach( CArl_dyn_source_file ${CARL_DYN_EXECS} )
 
 foreach( CArl_FETI_source_file ${CARL_FETI_EXECS} )
     string ( REPLACE ".cpp" "" full_CArl_FETI_exec_name ${CArl_FETI_source_file} )
@@ -198,7 +208,6 @@ foreach( libmesh_ext_source_file ${LIBMESH_EXT_EXECS} )
     
 endforeach( libmesh_ext_source_file ${LIBMESH_EXT_EXECS} )
 
-########### AJOUT ###########
 foreach( CArl_TIME_MONO_source_file ${CARL_TIME_MONO_EXECS} )
       string ( REPLACE ".cpp" "" full_CArl_TIME_MONO_exec_name ${CArl_TIME_MONO_source_file} )
       string ( REPLACE "${CMAKE_CURRENT_LIST_DIR}/${EXEC_SRC_DIR}/CArl_Time_Mono/" "" CArl_TIME_MONO_exec_name ${full_CArl_TIME_MONO_exec_name} )

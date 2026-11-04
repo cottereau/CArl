@@ -16,13 +16,13 @@ The model associated to the \f$\Omega_1\f$ domain will be considered as the `Mac
 
 \section traction_example_mesh Files and folders
 
-All the meshes and physical parameter files are found at the `examples/coupled_traction_test/meshes` folder. The domains \f$\Omega_1\f$ and \f$\Omega_2\f$ are modelized by the meshes `test_brick_A_1k.msh` and `test_brick_B_1k.msh` (each one of them has around \f$\sim1000\f$ elements). The coupling region is represented by the mesh `test_brick_C.msh` (with \f$\sim3500\f$ elements). The physical parameters are saved in the `test_brick_I_1_physical.dat`.
+All the meshes and physical parameter files are found at the `examples/coupled_static_traction_test/meshes` folder. The domains \f$\Omega_1\f$ and \f$\Omega_2\f$ are modelized by the meshes `test_brick_A_1k.msh` and `test_brick_B_1k.msh` (each one of them has around \f$\sim1000\f$ elements). The coupling region is represented by the mesh `test_brick_C.msh` (with \f$\sim3500\f$ elements). The physical parameters are saved in the `test_brick_I_1_physical.dat`.
 
 For simplicity, we will use the following "aliases" for the folders in this example
 
-	[meshes_dir] = examples/coupled_traction_test/meshes
-	[intersection_dir] = examples/coupled_traction_test/intersection
-	[solver_dir] = examples/coupled_traction_test/FETI_solver/brick_traction_1k
+	[meshes_dir] = examples/coupled_static_traction_test/meshes
+	[intersection_dir] = examples/coupled_static_traction_test/intersection
+	[solver_dir] = examples/coupled_static_traction_test/FETI_solver/brick_traction_1k
 
 \section traction_example_check_install Checking the compilation
 

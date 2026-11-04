@@ -54,6 +54,13 @@ void assemble_dynamic_elasticity_with_weight_and_bending(libMesh::EquationSystem
           double CK);
 
 
+/// Assemble the Time_Mono dynamic matrices (M, C, K) with domain weights
+void assemble_matrices_dynamic_with_weight(libMesh::EquationSystems& es,
+          const std::string& system_name,
+          weight_parameter_function& weight_mask,
+          WeightFunctionSystemType system_type);
+
+
 void apply_initial(libMesh::EquationSystems & es,
                    const std::string & system_name,
                    const bool & zeroed,

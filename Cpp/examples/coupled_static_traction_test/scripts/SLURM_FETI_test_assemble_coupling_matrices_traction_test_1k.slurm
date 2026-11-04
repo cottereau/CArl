@@ -19,4 +19,4 @@
 cd ${SLURM_SUBMIT_DIR}
 
 echo " --- Assemble coupling matrices ..."
-srun -np 4 $CARLBUILD/CArl_assemble_coupling -i ./FETI_solver/brick_traction_1k/assemble_coupling_1k.txt
+srun -n 4 $CARLBUILD/CArl_assemble_coupling -i ./FETI_solver/brick_traction_1k/assemble_coupling_1k.txt

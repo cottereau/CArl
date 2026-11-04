@@ -1,5 +1,5 @@
 #!/bin/bash
-# NOTE : remember to set the modules and any other PBS options before launching
+# NOTE : remember to set the modules and any other SLURM options before launching
 
 # - Build the intersections
 job_inter=`sbatch ./run/SLURM_FETI_test_inter_traction_test_1k.slurm`

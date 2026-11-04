@@ -23,8 +23,8 @@ cd ${SLURM_SUBMIT_DIR}
 mkdir -p ./FETI_solver/brick_traction_1k/system_matrices
 
 echo " --- Assemble clamped coupled model ..."
-srun -np 4 $CARLBUILD/libmesh_assemble_lin_homogeneous__min_x_clamped -i ./FETI_solver/brick_traction_1k/assemble_brick_traction_A_1k.txt 
+srun -n 4 $CARLBUILD/libmesh_assemble_lin_homogeneous__min_x_clamped -i ./FETI_solver/brick_traction_1k/assemble_brick_traction_A_1k.txt 
 
 echo " --- Assemble traction coupled model ..."
-srun -np 4 $CARLBUILD/libmesh_assemble_lin_homogeneous__max_x_traction -i ./FETI_solver/brick_traction_1k/assemble_brick_traction_B_1k.txt
+srun -n 4 $CARLBUILD/libmesh_assemble_lin_homogeneous__max_x_traction -i ./FETI_solver/brick_traction_1k/assemble_brick_traction_B_1k.txt
 

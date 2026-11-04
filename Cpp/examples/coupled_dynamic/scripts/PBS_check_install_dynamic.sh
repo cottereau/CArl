@@ -9,11 +9,11 @@
 job_ext=`qsub ../examples/coupled_dynamic/scripts/PBS_FETI_test_assemble_ext_solver_traction_test_1k_dyn.pbs`
 #
 ## - Build the coupling matrices AFTER finishing $job_inter
-#job_coupl=`qsub -W depend=afterok:$job_inter ../examples/coupled_traction_test/scripts/PBS_FETI_test_assemble_coupling_matrices_traction_test_1k.pbs`
+#job_coupl=`qsub -W depend=afterok:$job_inter ../examples/coupled_static_traction_test/scripts/PBS_FETI_test_assemble_coupling_matrices_traction_test_1k.pbs`
 #
 ## - Solve the coupled system AFTER finishing both $job_ext and $job_coupl
-#job_solve=`qsub -W depend=afterok:$job_ext:$job_coupl ../examples/coupled_traction_test/scripts/PBS_FETI_launch_coupled_solver.pbs`
+#job_solve=`qsub -W depend=afterok:$job_ext:$job_coupl ../examples/coupled_static_traction_test/scripts/PBS_FETI_launch_coupled_solver.pbs`
 #
 ## - Set the coupled solution mesh AFTER finishing $job_solve
 #echo " ---> After all the solver jobs are finished, execute:"
-#echo "      qsub ../examples/coupled_traction_test/scripts/PBS_FETI_apply_solution_traction_test_1k.pbs"
+#echo "      qsub ../examples/coupled_static_traction_test/scripts/PBS_FETI_apply_solution_traction_test_1k.pbs"

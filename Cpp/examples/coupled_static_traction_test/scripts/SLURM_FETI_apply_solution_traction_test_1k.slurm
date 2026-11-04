@@ -6,7 +6,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=4
 #
-# "ruche" PBS options
+# "ruche" SLURM options
 
 
 # Charge the modules here

@@ -18,4 +18,4 @@
 # On se place dans le repertoire depuis lequel le job a ete soumis
 cd ${SLURM_SUBMIT_DIR}
 
-srun -np 4 $CARLBUILD/CArl_FETI_setup_init -i ./FETI_solver/brick_traction_1k/PBS_setup_FETI_solver_1k.txt
+srun -n 4 $CARLBUILD/CArl_FETI_setup_init -i ./FETI_solver/brick_traction_1k/SLURM_setup_FETI_solver_1k.txt
