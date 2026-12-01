@@ -1,0 +1,5 @@
+# Generated run folders (choose a fresh RunFolder for each run).
+/*/run_*/
+# Local copies of SEM templates; external validation is site-specific.
+/Barre_libre_FEM_SEM/LOCAL_setup_Time_PH_FEM_SEM.txt
+/Barre_libre_FEM_SEM/LOCAL_setup_Time_PH_FEM_SEM_smoke.txt

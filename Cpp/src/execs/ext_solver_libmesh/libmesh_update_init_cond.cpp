@@ -1,3 +1,4 @@
+#include "Time_PH_entrypoints.h"
 #include "libmesh_update_init_cond.h"
 
 /** \brief Program used to update the initial conditions for a libMesh \f$x_{\mbox{Min}}\f$ face.
@@ -16,6 +17,7 @@ void set_state(libMesh::EquationSystems & es,
                const std::string & init_cond_acc_file);
 
 int main(int argc, char** argv) {
+  if(carl::time_ph::take_flag(argc,argv)) return carl::time_ph::update_init_cond(argc,argv);
   
   // --- Initialize libMesh
   libMesh::LibMeshInit init(argc, argv);

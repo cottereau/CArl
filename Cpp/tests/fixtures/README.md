@@ -1,0 +1,2 @@
+# Données de validation uniquement
+Les dix matrices PETSc archivées de l'exemple Barre_traction proviennent de la version précédente de CArl. Elles servent seulement au test indépendant `validate_time_ph.py`. Elles ne sont jamais lues par le setup, l'assemblage ou le solveur PH ; chaque calcul de production assemble ses propres matrices. Les empreintes SHA-256 sont dans le journal algébrique historique (ZIP d’origine / archive de provenance séparée). Le test les imprime aussi lors de son exécution.

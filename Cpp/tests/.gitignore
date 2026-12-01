@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+/validation_*.log
+/validation_fem_sem_etape1/

@@ -1,3 +1,4 @@
+#include "Time_PH_entrypoints.h"
 #include "libmesh_assemble_rhs_dyn.h"
 
 /** \brief Program used to assemble the right-hand side for a dynamic system with a clamped \f$x_{\mbox{Min}}\f$ face.
@@ -26,6 +27,7 @@ void fill_rhs_dirichlet_bc(libMesh::EquationSystems & es,
 
 
 int main(int argc, char** argv) {
+  if(carl::time_ph::take_flag(argc,argv)) return carl::time_ph::assemble_rhs(argc,argv);
   
   // --- Initialize libMesh
   libMesh::LibMeshInit init(argc, argv);

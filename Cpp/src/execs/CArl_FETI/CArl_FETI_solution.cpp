@@ -1,3 +1,4 @@
+#include "Time_PH_entrypoints.h"
 #include "CArl_FETI_solution.h"
 
 /** \file CArl_FETI_solution.cpp
@@ -31,6 +32,7 @@ This program outputs the solution vectors inside the `input_params.output_base` 
  */
 
 int main(int argc, char** argv) {
+  if(carl::time_ph::take_flag(argc,argv)) return carl::time_ph::feti_solution(argc,argv);
 
 	// --- Initialize libMesh
 	libMesh::LibMeshInit init(argc, argv);

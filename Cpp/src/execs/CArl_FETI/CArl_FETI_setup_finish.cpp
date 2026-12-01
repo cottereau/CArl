@@ -1,3 +1,4 @@
+#include "Time_PH_entrypoints.h"
 #include "CArl_FETI_setup_finish.h"
 
 /** \file CArl_FETI_setup_finish.cpp
@@ -59,6 +60,7 @@ This program outputs a series of files, all inside the `input_params.scratch_fol
 
  */
 int main(int argc, char** argv) {
+  if(carl::time_ph::take_flag(argc,argv)) return carl::time_ph::feti_setup_finish(argc,argv);
 
 	// --- Initialize libMesh
 	libMesh::LibMeshInit init(argc, argv);

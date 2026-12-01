@@ -1,0 +1,121 @@
+{
+  "original_archive": "CArl-romain-Time-PH(1).zip",
+  "original_sha256": "93645d2e01f0a330b54dc2d4195eeb72e0e5fa517818e546f5ebb71aec4c0910",
+  "files": {
+    "Cpp/CMakeLists.txt": {
+      "before_sha256": "df521a28fb66ec30623fed9cf1ebb1feccc41042d7fce6d6301638f723ba01da",
+      "after_sha256": "1af3d61b3a5d1ef12c860f0fa33d65530b634c42e261069f767112124886732e"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre/LOCAL_setup_Time_PH_m1.txt": {
+      "before_sha256": null,
+      "after_sha256": "f602b030eb51d835a335353d54244d4889b34d0799a627132f9a58cf745b1204"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre/LOCAL_setup_Time_PH_m5.txt": {
+      "before_sha256": null,
+      "after_sha256": "748b478f03a545ce56332d39ed1b51bf0c73d2b72ff5ed3973ab7cc896ee31cd"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre/LOCAL_setup_Time_PH_m5_box.txt": {
+      "before_sha256": null,
+      "after_sha256": "9338525ca115ac7a5e29c8b2691fa0de714fdd4b949f60eeeddc8fc59b15713b"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre/LOCAL_setup_Time_PH_smoke.txt": {
+      "before_sha256": null,
+      "after_sha256": "363918f14f3fe0a7eb6bd3b9c70c95bd8eff553d11d648963888dead6d2abf2c"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre/LOCAL_setup_Time_PH_smoke_box.txt": {
+      "before_sha256": null,
+      "after_sha256": "af91672b422fec0ba0de5ac9c78e9c5f1c3c6f89456240c170a3d4cc512f4c70"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre/PBS_setup_Time_PH_m1.txt": {
+      "before_sha256": null,
+      "after_sha256": "8182650a3cd684e660c59be4a5f0f2158077eab39c3e91d4181739e469b9833b"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre/PBS_setup_Time_PH_m5.txt": {
+      "before_sha256": null,
+      "after_sha256": "1f72407969e88c9e0791988bf255ddd9479a53270250ef7cf669b3f760696dca"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre/PBS_setup_Time_PH_m5_box.txt": {
+      "before_sha256": null,
+      "after_sha256": "6fb656651e814d0f3fdc53ac839eb24009877106e542a310f660e838a126c4c7"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre/mediator_box.map": {
+      "before_sha256": null,
+      "after_sha256": "ce9287feef90e728b904382a9696f09fd03ebfd6827ec1d3088770f0196f4cdd"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre_FEM_SEM/LOCAL_setup_Time_PH_FEM_SEM.txt.in": {
+      "before_sha256": null,
+      "after_sha256": "f5e4165db75eb97ecc22d4deef7883df11faa46ea8c38c66beb46a3e29c965e8"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre_FEM_SEM/SEM_B/input.spec": {
+      "before_sha256": null,
+      "after_sha256": "d54568785099df33f8ac7d079c49bedd8e2ab6d2f2a563a69283edc9582c4679"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre_FEM_SEM/SEM_B/mat.dat": {
+      "before_sha256": null,
+      "after_sha256": "729d6a6850806b0fa1765daec1cfa0ce257ee38dcb45b32199497c4dbbaef4cf"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre_FEM_SEM/SEM_B/mater.in": {
+      "before_sha256": null,
+      "after_sha256": "f6adce988fa9cd38400cb9a8d89aa891a560c7d6048cb1732c7c075dde32e414"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre_FEM_SEM/SEM_B/mesh.input": {
+      "before_sha256": null,
+      "after_sha256": "ad0fadf63cc7cd779ce475e345bf4063565b63a3c2efef1eebc89790aaa6acba"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre_FEM_SEM/SEM_B/stations.txt": {
+      "before_sha256": null,
+      "after_sha256": "c07132482c6a32c09bb3eb7a4d7a6c00d37c9e1a680c710d6f16d9a747082767"
+    },
+    "Cpp/examples/coupled_traction_dyn_test/Time_PH_solver/Barre_libre_FEM_SEM/Time_discretization_B_m80.dat": {
+      "before_sha256": null,
+      "after_sha256": "18988654949a816471c0e910344d30596a20ec237c097be8248fd042dbc543bd"
+    },
+    "Cpp/src/common/Time_PH/Time_PH_assembly.cpp": {
+      "before_sha256": "d6dbc416e910cbeee25ad673d84ed19e703735db1be51585987b3f5c8c1ecce3",
+      "after_sha256": "614425055ea96f9ade546fc8fe5659a55ed989c4cbc6c72ee74ed681189944c3"
+    },
+    "Cpp/src/common/Time_PH/Time_PH_local.cpp": {
+      "before_sha256": "bfefb4e1f47c40cd3dea7935e82cba3c98c62acf32cc8ad97afca4ee702a2fbd",
+      "after_sha256": "2b1956ed6188f0ace601a6b723d21d12bcb3725db83cac7445d7deafe979d82f"
+    },
+    "Cpp/src/execs/CArl_Time_PH/CArl_Time_PH_setup.cpp": {
+      "before_sha256": "64676f8eec9320ee3e025f6f1d91688ecd7f037e812bee817980250788f1c811",
+      "after_sha256": "e7b0dae8b545ea1a40dd3fe005ac218676e12c56702b610311d70c25453cd1da"
+    },
+    "Cpp/src/execs/sem_coupling/CArl_assemble_coupling_box_exact.cpp": {
+      "before_sha256": null,
+      "after_sha256": "03423b3ea81b872b5ec449b92eaecc8dbfe05277b0b09987f46f69fd0c70ddf0"
+    },
+    "Cpp/src/include/Time_PH_load.h": {
+      "before_sha256": null,
+      "after_sha256": "21622b813041d774e8d556fc8301fda1ac28d1fd6fd628385c193fccfaa16e29"
+    },
+    "Cpp/tests/validate_box_exact.py": {
+      "before_sha256": null,
+      "after_sha256": "dca6df2cd081afdda4bac5f5921b554a1dab99004ab140b26abb59277e615e23"
+    },
+    "Cpp/tests/validate_ph_setup.py": {
+      "before_sha256": "bc41d16fcd7a52b1937ab05e41c817dc52815190b43f36f7ba1c3c58ff845c0d",
+      "after_sha256": "49339399b96e9627c914f9363decd68091f5bb7eb4915670c70ca0b449226fd3"
+    },
+    "Cpp/tests/validation_fem_sem_etape1/box_exact.log": {
+      "before_sha256": null,
+      "after_sha256": "e049a7ff5e776f4cb76631ab15688fb29103da823b5d54a5eb40ad3a4ee1af78"
+    },
+    "Cpp/tests/validation_fem_sem_etape1/setup_only.log": {
+      "before_sha256": null,
+      "after_sha256": "314636f7ffc74b6a6fb44772d9665b6ba532f771a6a0c107302762c6167cd795"
+    },
+    "README_FEM_SEM_etape1.md": {
+      "before_sha256": null,
+      "after_sha256": "79df365e5c680ebb9f23eb1389693c2e5877738ac43d017a6ebccd679547f07e"
+    }
+  },
+  "checks": {
+    "box_exact": "PASS, three finite synthetic cases",
+    "setup_only": "PASS, mock tools",
+    "full_historical_driver": "timeout; inconclusive",
+    "target_compile": "not run",
+    "SEM_adapter": "not implemented"
+  }
+}

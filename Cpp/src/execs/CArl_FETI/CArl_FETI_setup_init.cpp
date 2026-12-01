@@ -1,3 +1,4 @@
+#include "Time_PH_entrypoints.h"
 #include "CArl_FETI_setup_init.h"
 
 /** \file CArl_FETI_setup_init.cpp
@@ -74,6 +75,7 @@ It will create a scratch folder with the path `input_params.scratch_folder_path`
  */
 
 int main(int argc, char** argv) {
+  if(carl::time_ph::take_flag(argc,argv)) return carl::time_ph::feti_setup_init(argc,argv);
 
 	// --- Initialize libMesh
 	libMesh::LibMeshInit init(argc, argv);

@@ -1,3 +1,4 @@
+#include "Time_PH_entrypoints.h"
 #include "CArl_FETI_iterate.h"
 /** \file CArl_FETI_iterate.cpp
  * 	\brief Program responsible to running the FETI iterations
@@ -77,6 +78,7 @@ This program outputs a series of files, all inside the `input_params.scratch_fol
  */
 
 int main(int argc, char** argv) {
+  if(carl::time_ph::take_flag(argc,argv)) return carl::time_ph::feti_iterate(argc,argv);
 
 	// --- Initialize libMesh
 	libMesh::LibMeshInit init(argc, argv);

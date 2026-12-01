@@ -101,6 +101,9 @@ set ( GC_DIR                          ${COMMON_SRC_DIR}/GC )
 set ( TIME_MONO_DIR                   ${COMMON_SRC_DIR}/Time_Mono )
 ########### AJOUT ###########
 
+# Time-PH sources
+set ( TIME_PH_DIR                     ${COMMON_SRC_DIR}/Time_PH )
+
 
 set ( EXT_LIBMESH_SOLVER_DIR            ${EXEC_SRC_DIR}/ext_solver_libmesh )
 set ( COMMON_EXT_LIBMESH_SOLVER_DIR     ${EXT_LIBMESH_SOLVER_DIR}/ext_solver_libmesh_common )
@@ -120,6 +123,7 @@ file ( GLOB MISC_SOURCES                    "${MISC_DIR}/*.cpp" )
 file ( GLOB GC_SOURCES                    "${GC_DIR}/*.cpp" )
 file ( GLOB TIME_MONO_SOURCES             "${TIME_MONO_DIR}/*.cpp" )
 ########### AJOUT ###########
+file ( GLOB TIME_PH_SOURCES               "${TIME_PH_DIR}/*.cpp" )
 
 
 # Source files - CArl execs.
@@ -129,6 +133,7 @@ file ( GLOB CARL_FETI_EXECS   "${EXEC_SRC_DIR}/CArl_FETI/*.cpp" )
 
 ########### AJOUT ###########
 file ( GLOB CARL_TIME_MONO_EXECS   "${EXEC_SRC_DIR}/CArl_Time_Mono/*.cpp" )
+file ( GLOB CARL_TIME_PH_EXECS     "${EXEC_SRC_DIR}/CArl_Time_PH/*.cpp" )
 ########### AJOUT ###########
 
 # Source files - external solvers (libMesh)
@@ -149,6 +154,11 @@ add_library( COMMON_EXT_LIBMESH_SOLVER_OBJS OBJECT      ${LIBMESH_EXT_COMMON})
 
 ########### AJOUT ###########
 add_library( TIME_MONO_OBJS OBJECT                    ${TIME_MONO_SOURCES} )
+# Time-PH object libraries, split to control libMesh linkage on legacy executables.
+add_library( TIME_PH_FETI_OBJS OBJECT               ${TIME_PH_DIR}/Time_PH_FETI.cpp )
+add_library( TIME_PH_ASSEMBLY_OBJS OBJECT           ${TIME_PH_DIR}/Time_PH_assembly.cpp )
+add_library( TIME_PH_LOCAL_OBJS OBJECT              ${TIME_PH_DIR}/Time_PH_local.cpp )
+target_include_directories(TIME_PH_ASSEMBLY_OBJS PRIVATE ${EXT_LIBMESH_SOLVER_DIR})
 ########### AJOUT ########### 
 
 # --- Set CArl executables
@@ -166,7 +176,8 @@ foreach( CArl_FETI_source_file ${CARL_FETI_EXECS} )
     add_executable (    ${CArl_FETI_exec_name} ${CArl_FETI_source_file} 
                         $<TARGET_OBJECTS:CARL_PARSERS_OBJS> $<TARGET_OBJECTS:COMMON_OBJS>
                         $<TARGET_OBJECTS:FETI_OBJS> $<TARGET_OBJECTS:MISC_OBJS> 
-                        $<TARGET_OBJECTS:COUPLING_MATRIX_OBJS> $<TARGET_OBJECTS:PETSC_MATRIX_OPERATIONS_OBJS> )
+                        $<TARGET_OBJECTS:COUPLING_MATRIX_OBJS> $<TARGET_OBJECTS:PETSC_MATRIX_OPERATIONS_OBJS>
+                        $<TARGET_OBJECTS:TIME_PH_FETI_OBJS> )
     #add_to_cached_list( CGAL_EXECUTABLE_TARGETS ${CArl_FETI_exec_name} )
     #target_link_libraries( ${CArl_FETI_exec_name} ${CGAL_LIBRARIES} ${BOOST_LIBRARIES} ${CGAL_3RD_PARTY_LIBRARIES} )
    target_link_libraries( ${CArl_FETI_exec_name} CGAL::CGAL CGAL::CGAL_Core ${Boost_LIBRARIES} )
@@ -189,7 +200,13 @@ endforeach( CArl_tools_source_file ${CARL_TOOLS_EXECS} )
 foreach( libmesh_ext_source_file ${LIBMESH_EXT_EXECS} )
     string ( REPLACE ".cpp" "" full_libmesh_ext_exec_name ${libmesh_ext_source_file} )
     string ( REPLACE "${CMAKE_CURRENT_LIST_DIR}/${EXEC_SRC_DIR}/ext_solver_libmesh/" "" libmesh_ext_exec_name ${full_libmesh_ext_exec_name} )
-    add_executable ( ${libmesh_ext_exec_name} ${libmesh_ext_source_file}
+    set(PH_LOCAL_OBJECTS "")
+    if(libmesh_ext_exec_name MATCHES "^libmesh_init_dyn_lin_homogeneous__(min_x_clamped|max_x_traction)$")
+        set(PH_LOCAL_OBJECTS $<TARGET_OBJECTS:TIME_PH_ASSEMBLY_OBJS>)
+    elseif(libmesh_ext_exec_name MATCHES "^libmesh_(assemble_rhs_dyn__(min_x_clamped|max_x_dirichlet)|update_init_cond)$")
+        set(PH_LOCAL_OBJECTS $<TARGET_OBJECTS:TIME_PH_LOCAL_OBJS>)
+    endif()
+    add_executable ( ${libmesh_ext_exec_name} ${libmesh_ext_source_file} ${PH_LOCAL_OBJECTS}
                      $<TARGET_OBJECTS:MISC_OBJS> $<TARGET_OBJECTS:COMMON_EXT_LIBMESH_SOLVER_OBJS>
                      $<TARGET_OBJECTS:PETSC_MATRIX_OPERATIONS_OBJS> $<TARGET_OBJECTS:COMMON_OBJS> $<TARGET_OBJECTS:CARL_PARSERS_OBJS> )
     #add_to_cached_list( CGAL_EXECUTABLE_TARGETS ${libmesh_ext_exec_name} )
@@ -212,6 +229,7 @@ foreach( CArl_TIME_MONO_source_file ${CARL_TIME_MONO_EXECS} )
 endforeach( CArl_TIME_MONO_source_file ${CARL_TIME_MONO_EXECS} )     
 
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${EXEC_SRC_DIR}/My_stuff/convert_petscvec_to_gmv.cpp")
 add_executable(convert_petscvec_to_gmv ${EXEC_SRC_DIR}/My_stuff/convert_petscvec_to_gmv.cpp
                $<TARGET_OBJECTS:TIME_MONO_OBJS> $<TARGET_OBJECTS:COMMON_EXT_LIBMESH_SOLVER_OBJS>
                $<TARGET_OBJECTS:CARL_PARSERS_OBJS> $<TARGET_OBJECTS:COMMON_OBJS> 
@@ -219,5 +237,26 @@ add_executable(convert_petscvec_to_gmv ${EXEC_SRC_DIR}/My_stuff/convert_petscvec
                $<TARGET_OBJECTS:PETSC_MATRIX_OPERATIONS_OBJS>)
 target_link_libraries(convert_petscvec_to_gmv ${LIBMESH_LIBRARIES})
 target_include_directories(convert_petscvec_to_gmv PRIVATE ${LIBMESH_INCLUDE_DIRS})
+endif()
+
+# Time-PH executables.
+foreach( CArl_TIME_PH_source_file ${CARL_TIME_PH_EXECS} )
+      string ( REPLACE ".cpp" "" full_CArl_TIME_PH_exec_name ${CArl_TIME_PH_source_file} )
+      string ( REPLACE "${CMAKE_CURRENT_LIST_DIR}/${EXEC_SRC_DIR}/CArl_Time_PH/" "" CArl_TIME_PH_exec_name ${full_CArl_TIME_PH_exec_name} )
+      set(PH_TIME_OBJECTS "")
+      if(CArl_TIME_PH_exec_name STREQUAL "CArl_Time_PH_iterate_finish")
+            set(PH_TIME_OBJECTS $<TARGET_OBJECTS:TIME_PH_FETI_OBJS>)
+      endif()
+      add_executable(   ${CArl_TIME_PH_exec_name} ${CArl_TIME_PH_source_file} ${PH_TIME_OBJECTS}
+                        $<TARGET_OBJECTS:CARL_PARSERS_OBJS> $<TARGET_OBJECTS:COMMON_OBJS>
+                        $<TARGET_OBJECTS:MISC_OBJS> $<TARGET_OBJECTS:COUPLING_MATRIX_OBJS>
+                        $<TARGET_OBJECTS:PETSC_MATRIX_OPERATIONS_OBJS> $<TARGET_OBJECTS:FETI_OBJS>)
+      target_link_libraries( ${CArl_TIME_PH_exec_name} CGAL::CGAL CGAL::CGAL_Core ${Boost_LIBRARIES} )
+endforeach( CArl_TIME_PH_source_file ${CARL_TIME_PH_EXECS} )
+
+# Experimental direct affine HEX8/GLL coupling, independent of libMesh basis numbering.
+add_executable(CArl_assemble_coupling_box_exact ${EXEC_SRC_DIR}/sem_coupling/CArl_assemble_coupling_box_exact.cpp)
+set_property(TARGET CArl_assemble_coupling_box_exact PROPERTY CXX_STANDARD 11)
+set_property(TARGET CArl_assemble_coupling_box_exact PROPERTY CXX_STANDARD_REQUIRED ON)
 
 ########### AJOUT ###########

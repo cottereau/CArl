@@ -1,0 +1,16 @@
+### PH FETI interface parameters
+# The LOCAL Time_PH launcher combines this file with LOCAL_setup_Time_PH_solver.txt.
+
+# Interface MPI job
+MPILaunchInterface 'mpirun -n 1'
+
+# Preconditioner and stopping criteria (squared preconditioned residual).
+CGPreconditionerType Coupling_operator
+CoupledConvRel 1e-12
+CoupledConvAbs 1e-24
+CoupledDiv 1e5
+CoupledIterMax 1000
+
+# Independent verification of the terminal velocity jump.
+InterfaceCheckRel 1e-6
+InterfaceCheckAbs 1e-12

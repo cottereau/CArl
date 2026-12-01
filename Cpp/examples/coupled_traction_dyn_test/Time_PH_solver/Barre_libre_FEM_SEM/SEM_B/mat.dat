@@ -1,0 +1,13 @@
+0.0 # xmin
+0.1 # xmax
+0.1 # xstep
+0.0 # ymin
+0.1 # ymax
+0.1 # ystep
+5.0 # zmax
+2 # layers from top to bottom
+2.4 12 # z in [2.6,5], alpha=1
+0.2 1 # z in [2.4,2.6], alpha=0.5
+0 # no lateral PML
+0 0 # no top or bottom PML
+1 # HEX8 geometry

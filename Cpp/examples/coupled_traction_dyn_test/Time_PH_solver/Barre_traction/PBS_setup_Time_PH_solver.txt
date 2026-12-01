@@ -1,0 +1,45 @@
+# PH: independent time grids and one interface solve per macro step.
+ClusterSchedulerType PBS
+ScriptFile ../examples/coupled_traction_dyn_test/Time_PH_solver/Barre_traction/common_script_time_ph.pbs
+# Must not exist yet. Change this name to start a new run.
+RunFolder ../examples/coupled_traction_dyn_test/Time_PH_solver/Barre_traction/run_PBS
+TimeDiscretizationA ../examples/coupled_traction_dyn_test/Time_PH_solver/Barre_traction/Time_discretization_A_m5.dat
+TimeDiscretizationB ../examples/coupled_traction_dyn_test/Time_PH_solver/Barre_traction/Time_discretization_B_m5.dat
+NewmarkParametersA ../examples/coupled_traction_dyn_test/meshes/test_brick_Newmark_A.dat
+NewmarkParametersB ../examples/coupled_traction_dyn_test/meshes/test_brick_Newmark_B.dat
+
+# Spatial data and weights (independent of the time roles).
+MeshA ../examples/coupled_traction_dyn_test/meshes/Barre_A.msh
+MeshB ../examples/coupled_traction_dyn_test/meshes/Barre_B.msh
+MeshC ../examples/coupled_traction_dyn_test/meshes/Barre_C.msh
+PhysicalParametersA ../examples/coupled_traction_dyn_test/meshes/Barre_physical.dat
+PhysicalParametersB ../examples/coupled_traction_dyn_test/meshes/Barre_physical.dat
+MeshWeight ../examples/coupled_traction_dyn_test/meshes/Barre_mask.msh
+WeightIndexes ../examples/coupled_traction_dyn_test/meshes/Barre_mask_idx.dat
+SystemTypeA Macro
+SystemTypeB Micro
+CouplingWidth 0.2e-3
+CouplingRigidity 30.0e9
+
+# Mechanical BCs: same as the original Barre_traction code.
+BoundaryTypeA CLAMPED_Z0
+BoundaryTypeB PRESCRIBED_Z5
+PenaltyA 1e10
+PenaltyB 1e10
+AmplitudeB 1.0
+OmegaB 17500
+ExcitationCyclesB 1.0
+
+# Independent PBS jobs: reserve ranks per job in ScriptFile.
+MPILaunchA 'mpirun -n 1'
+MPILaunchB 'mpirun -n 1'
+ParallelDomains YES
+
+# Local mechanical KSP tolerances.
+SysEpsA 1e-12
+SysEpsB 1e-12
+SysIterDivA 5000
+SysIterDivB 5000
+
+# Independent PH interface configuration (merged by the PBS submission script).
+FETISetupParametersFile ../examples/coupled_traction_dyn_test/Time_PH_solver/Barre_traction/FETI_solver/PBS_setup_FETI_solver.txt

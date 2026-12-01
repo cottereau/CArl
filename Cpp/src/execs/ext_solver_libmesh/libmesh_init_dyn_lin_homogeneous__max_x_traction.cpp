@@ -1,3 +1,4 @@
+#include "Time_PH_entrypoints.h"
 #include "libmesh_init_dyn_lin_homogeneous.h"
 
 /** \brief Program used to initialize the dynamic system for a homogeneous model with a traction applied to \f$x_{\mbox{Max}}\f$ face.
@@ -32,6 +33,7 @@ void fill_mat_dirichlet_bc(libMesh::EquationSystems & es,
                            const std::string & system_name);                   
 
 int main(int argc, char** argv) {
+  if(carl::time_ph::take_flag(argc,argv)) return carl::time_ph::assemble(argc,argv);
 
   // --- Initialize libMesh
   libMesh::LibMeshInit init(argc, argv);

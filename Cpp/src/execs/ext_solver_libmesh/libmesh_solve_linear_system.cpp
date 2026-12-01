@@ -11,6 +11,8 @@ int main(int argc, char** argv) {
 
   // libMesh's C++ / MPI communicator wrapper
   libMesh::Parallel::Communicator& WorldComm = init.comm();
+  // Fail on PETSc I/O or algebra errors instead of exporting an invalid solution.
+  CHKERRABORT(WorldComm.get(), PetscPushErrorHandler(PetscAbortErrorHandler, NULL));
 
   // Number of processors and processor rank.
   int rank = WorldComm.rank();
@@ -82,6 +84,10 @@ int main(int argc, char** argv) {
   KSP_solver.solve(sys_mat,sys_sol_vec,sys_rhs_vec,input_params.sys_eps,input_params.sys_iter_div);
   perf_log.pop("Solving the linear system");
   KSP_solver.print_converged_reason();
+  // Generic safety check: do not publish a failed linear solve.
+  KSPConvergedReason reason;
+  CHKERRABORT(WorldComm.get(), KSPGetConvergedReason(KSP_solver.ksp(), &reason));
+  if (reason <= 0) { PetscPrintf(WorldComm.get(), "Linear solve failed: %d\n", (int)reason); MPI_Abort(WorldComm.get(), 2); }
 
 // Print MatLab debugging output? Variable defined at "carl_headers.h"
 #ifdef PRINT_MATLAB_DEBUG

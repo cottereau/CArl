@@ -1,0 +1,49 @@
+# PH: independent time grids and one interface solve per macro step.
+ClusterSchedulerType LOCAL
+# Must not exist yet. Change this name to start a new run.
+RunFolder ../examples/coupled_traction_dyn_test/Time_PH_solver/Barre_traction/run_m1_LOCAL
+TimeDiscretizationA ../examples/coupled_traction_dyn_test/Time_PH_solver/Barre_traction/Time_discretization_A_m1.dat
+TimeDiscretizationB ../examples/coupled_traction_dyn_test/Time_PH_solver/Barre_traction/Time_discretization_B_m1.dat
+NewmarkParametersA ../examples/coupled_traction_dyn_test/meshes/test_brick_Newmark_A.dat
+NewmarkParametersB ../examples/coupled_traction_dyn_test/meshes/test_brick_Newmark_B.dat
+
+# Spatial data and weights (independent of the time roles).
+MeshA ../examples/coupled_traction_dyn_test/meshes/Barre_A.msh
+MeshB ../examples/coupled_traction_dyn_test/meshes/Barre_B.msh
+MeshC ../examples/coupled_traction_dyn_test/meshes/Barre_C.msh
+PhysicalParametersA ../examples/coupled_traction_dyn_test/meshes/Barre_physical.dat
+PhysicalParametersB ../examples/coupled_traction_dyn_test/meshes/Barre_physical.dat
+MeshWeight ../examples/coupled_traction_dyn_test/meshes/Barre_mask.msh
+WeightIndexes ../examples/coupled_traction_dyn_test/meshes/Barre_mask_idx.dat
+SystemTypeA Macro
+SystemTypeB Micro
+CouplingWidth 0.2e-3
+CouplingRigidity 30.0e9
+
+# Mechanical BCs: same as the original Barre_traction code.
+BoundaryTypeA CLAMPED_Z0
+BoundaryTypeB PRESCRIBED_Z5
+PenaltyA 1e10
+PenaltyB 1e10
+AmplitudeB 1.0
+OmegaB 17500
+ExcitationCyclesB 1.0
+
+# Independent MPI jobs: reserve at least the sum of local ranks.
+MPILaunchA 'mpirun -n 1'
+MPILaunchB 'mpirun -n 1'
+MPILaunchInterface 'mpirun -n 1'
+ParallelDomains YES
+
+# Local KSP tolerances, FETI squared preconditioned residual and true jump.
+SysEpsA 1e-12
+SysEpsB 1e-12
+SysIterDivA 5000
+SysIterDivB 5000
+CGPreconditionerType Coupling_operator
+CoupledConvRel 1e-12
+CoupledConvAbs 1e-24
+CoupledDiv 1e5
+CoupledIterMax 1000
+InterfaceCheckRel 1e-6
+InterfaceCheckAbs 1e-12
