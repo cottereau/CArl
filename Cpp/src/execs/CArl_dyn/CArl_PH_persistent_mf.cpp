@@ -1,0 +1,877 @@
+/*
+ *  CArl_PH_persistent_mf.cpp
+ *
+ *  Time-PH (Prakash-Hjelmstad, romain-Time-PH-clean formulation) coupled loop
+ *  in ONE process, with a MATRIX-FREE interface solve:
+ *
+ *      H Lambda^m = r = C_A v_A,free - C_B v_B,free
+ *      H p = C_A R_A (C_A^T p) + C_B R_B (C_B^T p)            (never formed)
+ *
+ *    R_A f = gamma_A dT Mtilde_A^-1 f       (one implicit step from rest,
+ *                                            A factorised once: MUMPS Cholesky)
+ *    R_B f = terminal velocity of m explicit steps of B from rest under the
+ *            ramp (j/m) f, run on the exact m-hop halo of the band: BFS of
+ *            depth m on |K_B| (+|D_B|) from the columns of C_B.  With a
+ *            diagonal Mtilde_B this is the exact domain of dependence, so the
+ *            result equals full-B stepping and its cost does not grow with B.
+ *
+ *  Interface CG (prefix h_, default KSPCG; -h_ksp_type fcg for an inexact A):
+ *    - preconditioner (-ph_pc sparse|jacobi|none, default sparse):
+ *        P = gA dT C_A D_A^-1 C_A^T + gB dt (m+1)/2 C_B D_B^-1 C_B^T
+ *        D_A = diag(Mtilde_A) (-ph_pc_A diag) or lumped M_A (-ph_pc_A lump),
+ *        D_B = diag(Mtilde_B); P is mediator-sized and sparse, solved by an
+ *        inner KSP (prefix php_, default preonly + MUMPS Cholesky);
+ *    - warm start x0 = 2 Lambda^0 - Lambda^-1, with H x0 = 2 b^0 - b^-1 known;
+ *    - recycling: H-orthonormal (W, HW), k <= -ph_recycle (default 40), the
+ *      initial guess is projected on span(W); each solution increment is
+ *      H-orthogonalised (MGS, twice) and added with an exact H product (one
+ *      per step), unless d'Hd <= -ph_recycle_tol (1e-10) Lambda'b (noise).
+ *      CG always runs: the warm-start residual is an estimate only.
+ *
+ *  Implicit-B control: if Mtilde_B is not diagonal (consistent mass, beta_B >
+ *  0) B's steps use a cached MUMPS factorisation (prefix b_) and no halo.
+ *
+ *  Checks at start-up: Mtilde_B diagonal or not, halo R_B == full-B R_B on a random
+ *  vector, symmetry p'Hq vs q'Hp, and (-ph_check_dense <H.petscmat>) the
+ *  matrix-free H against the assembled one.
+ *
+ *  Usage (from the CArl build directory, like the other CArl_dyn tools):
+ *    srun -n N CArl_PH_persistent_mf -i <05_dyn_solver deck> -o <out dir>
+ *         [-ph_steps N] [-ph_rtol 1e-11] [-ph_pc sparse] [-ph_pc_A diag]
+ *         [-ph_recycle 40] [-ph_halo 1] [-ph_check_dense H.petscmat]
+ *  Writes <out>/results/{disp,speed}_{A,B}_<n m>.petscvec, <out>/ph_gap.dat
+ *  (step gap |C_A v_A|) and <out>/ph_cg.dat (per-step CG statistics).
+ */
+
+#include "CArl_loop_dyn.h"
+#include "carl_loop_dyn_force_parser.h"
+#include <petscksp.h>
+#include <petsctime.h>
+#include <deque>
+
+namespace
+{
+MPI_Comm g_comm;
+int g_rank = 0;
+
+void die(const std::string& msg)
+{
+  if (g_rank == 0) std::cerr << "[PH-mf] ERROR: " << msg << std::endl;
+  MPI_Abort(g_comm, 3);
+}
+
+bool exists(const std::string& p)
+{
+  std::FILE* f = std::fopen(p.c_str(), "r");
+  if (!f) return false;
+  std::fclose(f);
+  return true;
+}
+
+Mat load_mat(const std::string& p)
+{
+  Mat A;
+  MatCreate(g_comm, &A);
+  carl::read_PETSC_matrix(A, p, g_comm);
+  return A;
+}
+
+Vec load_vec(const std::string& p)
+{
+  Vec v;
+  VecCreate(g_comm, &v);
+  carl::read_PETSC_vector(v, p, g_comm);
+  return v;
+}
+
+// ---------------------------------------------------------------- series
+struct Series
+{
+  std::vector<double> t, v;
+  std::string name;
+  void read(const std::string& p)
+  {
+    name = p;
+    std::ifstream f(p);
+    if (!f) die("cannot read time series " + p);
+    double a, b;
+    std::string line;
+    while (std::getline(f, line))
+    {
+      std::istringstream ss(line);
+      if (ss >> a >> b) { t.push_back(a); v.push_back(b); }
+    }
+    if (t.size() < 2) die("time series " + p + " has fewer than 2 samples");
+  }
+  double at(double x) const
+  {
+    const double eps = 1e-9 * (t.back() - t.front());
+    if (x < t.front() - eps || x > t.back() + eps)
+    {
+      std::ostringstream m;
+      m << "load time " << x << " s outside " << name << " [" << t.front()
+        << ", " << t.back() << "] s";
+      die(m.str());
+    }
+    auto it = std::lower_bound(t.begin(), t.end(), x - eps);
+    size_t i = std::min<size_t>(std::max<long>(it - t.begin(), 1), t.size() - 1);
+    const double w = (x - t[i - 1]) / (t[i] - t[i - 1]);
+    return (1.0 - w) * v[i - 1] + w * v[i];
+  }
+};
+
+// --------------------------------------------- |A| (entry-wise), any AIJ
+Mat abs_copy(Mat A)
+{
+  Mat B;
+  MatDuplicate(A, MAT_COPY_VALUES, &B);
+  PetscBool is_mpi;
+  PetscObjectTypeCompare((PetscObject) B, MATMPIAIJ, &is_mpi);
+  std::vector<Mat> blocks;
+  if (is_mpi)
+  {
+    Mat Ad, Ao;
+    const PetscInt* cmap;
+    MatMPIAIJGetSeqAIJ(B, &Ad, &Ao, &cmap);
+    blocks = {Ad, Ao};
+  }
+  else
+    blocks = {B};
+  for (Mat S : blocks)
+  {
+    MatInfo info;
+    MatGetInfo(S, MAT_LOCAL, &info);
+    PetscScalar* a;
+    MatSeqAIJGetArray(S, &a);
+    for (PetscInt k = 0; k < (PetscInt) info.nz_used; ++k) a[k] = PetscAbsScalar(a[k]);
+    MatSeqAIJRestoreArray(S, &a);
+  }
+  MatAssemblyBegin(B, MAT_FINAL_ASSEMBLY);
+  MatAssemblyEnd(B, MAT_FINAL_ASSEMBLY);
+  return B;
+}
+
+void binarize(Vec s)
+{
+  PetscScalar* a;
+  PetscInt n;
+  VecGetLocalSize(s, &n);
+  VecGetArray(s, &a);
+  for (PetscInt i = 0; i < n; ++i) a[i] = (PetscRealPart(a[i]) != 0.0) ? 1.0 : 0.0;
+  VecRestoreArray(s, &a);
+}
+
+// ------------------------------------------------- explicit B on an index set
+//  Rows/cols restricted to IS `is` (all local rows when no halo).  Mtilde_B
+//  diagonal: a = dinv .* (F - K u_p - D v_p).
+struct BLocal
+{
+  IS is = NULL;
+  Mat K = NULL, D = NULL, C = NULL;   // K, D on is x is; C = C_B(:, is)
+  Vec dinv = NULL;                     // 1 / diag(Mtilde_B) on is (explicit B)
+  KSP ksp = NULL;                      // Mtilde_B solver (implicit B, is = all)
+  Vec u, v, a, up, vp, rhs, tmp, f;    // work vectors on is
+  PetscInt nglob = 0;
+  double dt, beta, gamma;
+  int m;
+
+  void setup(Mat KB, Mat DB, Mat CB, Vec dinvB, IS is_, const carl::NewmarkParams& nm, int m_)
+  {
+    is = is_;
+    dt = nm.deltat; beta = nm.beta; gamma = nm.gamma; m = m_;
+    MatCreateSubMatrix(KB, is, is, MAT_INITIAL_MATRIX, &K);
+    if (DB) MatCreateSubMatrix(DB, is, is, MAT_INITIAL_MATRIX, &D);
+    PetscInt r0, r1;
+    MatGetOwnershipRange(CB, &r0, &r1);
+    IS rows;
+    ISCreateStride(g_comm, r1 - r0, r0, 1, &rows);
+    MatCreateSubMatrix(CB, rows, is, MAT_INITIAL_MATRIX, &C);
+    ISDestroy(&rows);
+    MatCreateVecs(K, &u, NULL);
+    for (Vec* w : {&v, &a, &up, &vp, &rhs, &tmp, &f}) VecDuplicate(u, w);
+    Vec sub;
+    VecGetSubVector(dinvB, is, &sub);
+    VecDuplicate(u, &dinv);
+    VecCopy(sub, dinv);
+    VecRestoreSubVector(dinvB, is, &sub);
+    ISGetSize(is, &nglob);
+  }
+
+  // m steps from rest, load (j/m) f; leaves (u, v, a) at t_m
+  void ramp_from_rest(Vec f_in)
+  {
+    VecZeroEntries(u); VecZeroEntries(v); VecZeroEntries(a);
+    for (int j = 1; j <= m; ++j)
+    {
+      VecCopy(u, up);
+      VecAXPY(up, dt, v);
+      VecAXPY(up, (0.5 - beta) * dt * dt, a);
+      VecCopy(v, vp);
+      VecAXPY(vp, (1.0 - gamma) * dt, a);
+      MatMult(K, up, rhs);
+      VecScale(rhs, -1.0);
+      if (D) { MatMult(D, vp, tmp); VecAXPY(rhs, -1.0, tmp); }
+      VecAXPY(rhs, (double) j / (double) m, f_in);
+      if (ksp) KSPSolve(ksp, rhs, a);
+      else     VecPointwiseMult(a, dinv, rhs);
+      VecWAXPY(u, beta * dt * dt, a, up);
+      VecWAXPY(v, gamma * dt, a, vp);
+    }
+  }
+
+  void destroy()
+  {
+    MatDestroy(&K); if (D) MatDestroy(&D); MatDestroy(&C);
+    for (Vec* w : {&dinv, &u, &v, &a, &up, &vp, &rhs, &tmp, &f}) VecDestroy(w);
+  }
+};
+
+// ------------------------------------------------------------- H context
+struct HCtx
+{
+  Mat CA;            // L x nA
+  KSP kspA;          // Mtilde_A, factorised once
+  Vec tA, sA;        // nA work
+  double sclA;       // gamma_A dT
+  BLocal* B;         // halo B
+  Vec yB;            // L work
+  long n_apply = 0;
+};
+
+PetscErrorCode H_mult(Mat H, Vec p, Vec y)
+{
+  HCtx* c;
+  MatShellGetContext(H, &c);
+  // A: C_A (gA dT Mtilde_A^-1) C_A^T p
+  MatMultTranspose(c->CA, p, c->tA);
+  KSPSolve(c->kspA, c->tA, c->sA);
+  MatMult(c->CA, c->sA, y);
+  VecScale(y, c->sclA);
+  // B: C_B R_B C_B^T p   (m explicit steps on the halo)
+  MatMultTranspose(c->B->C, p, c->B->f);
+  c->B->ramp_from_rest(c->B->f);
+  MatMult(c->B->C, c->B->v, c->yB);
+  VecAXPY(y, 1.0, c->yB);
+  c->n_apply++;
+  return 0;
+}
+
+// ------------------------------------------------------- preconditioner
+struct PCtx
+{
+  int mode = 0;      // 0 none, 1 jacobi, 2 sparse
+  Mat P = NULL;
+  KSP kspP = NULL;
+  Vec dinv = NULL;
+};
+
+PetscErrorCode P_apply(PC pc, Vec x, Vec y)
+{
+  PCtx* c;
+  PCShellGetContext(pc, &c);
+  if (c->mode == 2) KSPSolve(c->kspP, x, y);
+  else if (c->mode == 1) VecPointwiseMult(y, c->dinv, x);
+  else VecCopy(x, y);
+  return 0;
+}
+
+// C diag(dinv) C^T  (dinv on C's columns)
+Mat cdct(Mat C, Vec dinv)
+{
+  Mat Cs, R;
+  MatDuplicate(C, MAT_COPY_VALUES, &Cs);
+  MatDiagonalScale(Cs, NULL, dinv);
+  MatMatTransposeMult(Cs, C, MAT_INITIAL_MATRIX, PETSC_DETERMINE, &R);
+  MatDestroy(&Cs);
+  return R;
+}
+
+void write_vec(Vec v, const std::string& p) { carl::write_PETSC_vector(v, p, 0, g_comm, 1); }
+
+double rel(Vec x, Vec ref)
+{
+  Vec d;
+  VecDuplicate(x, &d);
+  VecWAXPY(d, -1.0, ref, x);
+  PetscReal a, b;
+  VecNorm(d, NORM_2, &a);
+  VecNorm(ref, NORM_2, &b);
+  VecDestroy(&d);
+  return b > 0 ? a / b : a;
+}
+} // namespace
+
+// =========================================================================
+int main(int argc, char** argv)
+{
+  libMesh::LibMeshInit init(argc, argv);
+  libMesh::Parallel::Communicator& WorldComm = init.comm();
+  g_comm = WorldComm.get();
+  g_rank = WorldComm.rank();
+
+  GetPot command_line(argc, argv);
+  GetPot field_parser;
+  std::string deck, outdir = "work_mf";
+  if (!command_line.search(2, "--inputfile", "-i")) die("usage: -i <dyn deck> -o <out dir>");
+  deck = command_line.next(deck);
+  field_parser.parse_input_file(deck, "#", "\n", " \t\n");
+  if (command_line.search(2, "--output", "-o")) outdir = command_line.next(outdir);
+
+  carl::feti_loop_dyn_params ip;
+  get_input_params(field_parser, ip);
+  const carl::NewmarkParams nmA = ip.newmark_A, nmB = ip.newmark_B;
+  const int m = ip.inner_loop_times;
+  if (nmA.alpha != 0.0 || nmB.alpha != 0.0) die("HHT alpha != 0 is not supported");
+  if (ip.force_prepare_method != carl::ForcePrepareMethod::MODAL_PRODUCT)
+    die("only ForcePrepareMethod Product (modal x time series) is supported");
+
+  carl::dyn_force_params fp;
+  {
+    GetPot fparser;
+    fparser.parse_input_file(ip.force_prepare_params, "#", "\n", " \t\n");
+    carl::get_input_params(fparser, ip.force_prepare_method, fp);
+  }
+
+  // ------------------------------------------------------------ options
+  PetscInt nsteps = ip.outer_loop_times, recycle_max = 40;
+  PetscReal rtol = 1e-11, recycle_tol = 1e-10;
+  PetscBool use_halo = PETSC_TRUE, check_halo = PETSC_TRUE;
+  char pcmode[32] = "sparse", pcA[32] = "diag", dense_path[PETSC_MAX_PATH_LEN] = "";
+  PetscBool has_dense = PETSC_FALSE;
+  PetscOptionsGetInt(NULL, NULL, "-ph_steps", &nsteps, NULL);
+  PetscOptionsGetInt(NULL, NULL, "-ph_recycle", &recycle_max, NULL);
+  PetscOptionsGetReal(NULL, NULL, "-ph_rtol", &rtol, NULL);
+  PetscOptionsGetReal(NULL, NULL, "-ph_recycle_tol", &recycle_tol, NULL);
+  PetscOptionsGetBool(NULL, NULL, "-ph_halo", &use_halo, NULL);
+  PetscOptionsGetBool(NULL, NULL, "-ph_check_halo", &check_halo, NULL);
+  PetscOptionsGetString(NULL, NULL, "-ph_pc", pcmode, sizeof(pcmode), NULL);
+  PetscOptionsGetString(NULL, NULL, "-ph_pc_A", pcA, sizeof(pcA), NULL);
+  PetscOptionsGetString(NULL, NULL, "-ph_check_dense", dense_path, sizeof(dense_path), &has_dense);
+
+  if (g_rank == 0)
+  {
+    std::cout << "\n[PH-mf] Time-PH, matrix-free interface CG, one process group\n"
+              << "  m = " << m << ", dT_A = " << nmA.deltat << " (beta " << nmA.beta
+              << ", gamma " << nmA.gamma << "), dt_B = " << nmB.deltat << " (beta "
+              << nmB.beta << ", gamma " << nmB.gamma << "), steps = " << nsteps << "\n"
+              << "  pc = " << pcmode << " (A term: " << pcA << "), rtol = " << rtol
+              << ", recycle k_max = " << recycle_max << ", halo = " << (use_halo ? "on" : "off")
+              << "\n  out = " << outdir << std::endl;
+    std::string cmd = "mkdir -p " + outdir + "/results";
+    if (std::system(cmd.c_str()) != 0) die("cannot create " + outdir);
+  }
+  MPI_Barrier(g_comm);
+
+  PetscLogDouble t_start, t_now;
+  PetscTime(&t_start);
+
+  // ------------------------------------------------------------ matrices
+  Mat MtA = load_mat(ip.matrix_A.mass_tilde), KA = load_mat(ip.matrix_A.stiffness);
+  Mat MtB = load_mat(ip.matrix_B.mass_tilde), KB = load_mat(ip.matrix_B.stiffness);
+  Mat CA = load_mat(ip.matrix_A.coupling), CB = load_mat(ip.matrix_B.coupling);
+  Mat DA = NULL, DB = NULL;
+  auto nonzero = [](Mat M) { PetscReal n; MatNorm(M, NORM_FROBENIUS, &n); return n > 0; };
+  if (!ip.matrix_A.damping.empty() && exists(ip.matrix_A.damping))
+  { DA = load_mat(ip.matrix_A.damping); if (!nonzero(DA)) MatDestroy(&DA); }
+  if (!ip.matrix_B.damping.empty() && exists(ip.matrix_B.damping))
+  { DB = load_mat(ip.matrix_B.damping); if (!nonzero(DB)) MatDestroy(&DB); }
+
+  PetscInt L, nA, nB;
+  MatGetSize(CA, &L, &nA);
+  MatGetSize(CB, NULL, &nB);
+
+  Vec modalA = load_vec(fp.modal_A), modalB = load_vec(fp.modal_B);
+  Series serA, serB;
+  serA.read(fp.time_series_A);
+  serB.read(fp.time_series_B);
+
+  // ------------------------------------------- A: factorise Mtilde_A once
+  KSP kspA;
+  KSPCreate(g_comm, &kspA);
+  KSPSetOptionsPrefix(kspA, "a_");
+  KSPSetOperators(kspA, MtA, MtA);
+  {
+    KSPSetType(kspA, KSPPREONLY);
+    PC pc;
+    KSPGetPC(kspA, &pc);
+    PCSetType(pc, PCCHOLESKY);
+    PCFactorSetMatSolverType(pc, MATSOLVERMUMPS);
+  }
+  KSPSetFromOptions(kspA);
+  KSPSetUp(kspA);
+
+  // ------------------------------------------- B: explicit, diagonal Mtilde
+  Vec dB, dinvB;
+  bool B_implicit = false;
+  KSP kspB = NULL;
+  MatCreateVecs(MtB, &dB, NULL);
+  MatGetDiagonal(MtB, dB);
+  {
+    Vec x, y, z;
+    VecDuplicate(dB, &x); VecDuplicate(dB, &y); VecDuplicate(dB, &z);
+    PetscRandom rnd;
+    PetscRandomCreate(g_comm, &rnd);
+    PetscRandomSetFromOptions(rnd);
+    VecSetRandom(x, rnd);
+    PetscRandomDestroy(&rnd);
+    MatMult(MtB, x, y);
+    VecPointwiseMult(z, dB, x);
+    const double off = rel(z, y);
+    if (g_rank == 0) std::cout << "  check Mtilde_B diagonal: ||Mx - diag(M) x|| / ||Mx|| = " << off << std::endl;
+    B_implicit = off > 1e-13;
+    if (B_implicit && g_rank == 0)
+      std::cout << "  Mtilde_B is NOT diagonal -> implicit B: Mtilde_B factorised once "
+                   "(prefix b_), no halo (an implicit step has a global domain of dependence)"
+                << std::endl;
+    if (B_implicit && nmB.beta == 0.0)
+      die("Mtilde_B is not diagonal but beta_B = 0: an explicit B needs a lumped mass (LumpedMass)");
+    VecDestroy(&x); VecDestroy(&y); VecDestroy(&z);
+  }
+  VecDuplicate(dB, &dinvB);
+  VecCopy(dB, dinvB);
+  VecReciprocal(dinvB);
+  if (B_implicit)
+  {
+    KSPCreate(g_comm, &kspB);
+    KSPSetOptionsPrefix(kspB, "b_");
+    KSPSetOperators(kspB, MtB, MtB);
+    KSPSetType(kspB, KSPPREONLY);
+    PC pc;
+    KSPGetPC(kspB, &pc);
+    PCSetType(pc, PCCHOLESKY);
+    PCFactorSetMatSolverType(pc, MATSOLVERMUMPS);
+    KSPSetFromOptions(kspB);
+    KSPSetUp(kspB);
+    use_halo = PETSC_FALSE;
+  }
+
+  // -------------------------------------- m-hop halo of the band in B
+  PetscInt r0, r1;
+  MatGetOwnershipRange(KB, &r0, &r1);
+  IS is_all, is_halo;
+  ISCreateStride(g_comm, r1 - r0, r0, 1, &is_all);
+  if (use_halo)
+  {
+    Mat aC = abs_copy(CB), aK = abs_copy(KB), aD = DB ? abs_copy(DB) : NULL;
+    Vec ones, s, t;
+    MatCreateVecs(CB, &s, &ones);   // s: nB (columns), ones: L
+    VecSet(ones, 1.0);
+    MatMultTranspose(aC, ones, s);
+    binarize(s);
+    VecDuplicate(s, &t);
+    PetscReal n0;
+    VecSum(s, &n0);
+    for (int k = 0; k < m; ++k)
+    {
+      MatMult(aK, s, t);
+      if (aD) MatMultAdd(aD, s, t, t);
+      VecAXPY(s, 1.0, t);
+      binarize(s);
+    }
+    PetscReal nh;
+    VecSum(s, &nh);
+    const PetscScalar* a;
+    PetscInt nl, lo;
+    VecGetLocalSize(s, &nl);
+    VecGetOwnershipRange(s, &lo, NULL);
+    VecGetArrayRead(s, &a);
+    std::vector<PetscInt> idx;
+    for (PetscInt i = 0; i < nl; ++i) if (PetscRealPart(a[i]) > 0) idx.push_back(lo + i);
+    VecRestoreArrayRead(s, &a);
+    ISCreateGeneral(g_comm, (PetscInt) idx.size(), idx.data(), PETSC_COPY_VALUES, &is_halo);
+    if (g_rank == 0)
+      std::cout << "  B halo: " << (long) n0 << " band dofs -> " << (long) nh << " dofs after "
+                << m << " hops of |K_B|" << (aD ? "+|D_B|" : "") << "  (" << nB
+                << " in B, " << 100.0 * nh / nB << " %)" << std::endl;
+    MatDestroy(&aC); MatDestroy(&aK); if (aD) MatDestroy(&aD);
+    VecDestroy(&ones); VecDestroy(&s); VecDestroy(&t);
+  }
+  else
+    ISDuplicate(is_all, &is_halo);
+
+  BLocal Bh;
+  Bh.setup(KB, DB, CB, dinvB, is_halo, nmB, m);
+  Bh.ksp = kspB;                       // NULL for an explicit B
+
+  // ------------------------------------------------------- H shell
+  HCtx hc;
+  hc.CA = CA; hc.kspA = kspA; hc.sclA = nmA.gamma * nmA.deltat; hc.B = &Bh;
+  MatCreateVecs(CA, &hc.tA, &hc.yB);
+  VecDuplicate(hc.tA, &hc.sA);
+  Mat H;
+  {
+    PetscInt lm;
+    VecGetLocalSize(hc.yB, &lm);
+    MatCreateShell(g_comm, lm, lm, L, L, &hc, &H);
+    MatShellSetOperation(H, MATOP_MULT, (void (*)(void)) H_mult);
+  }
+
+  // ------------------------------------------------- start-up checks
+  {
+    Vec p, q, Hp, Hq;
+    VecDuplicate(hc.yB, &p); VecDuplicate(p, &q); VecDuplicate(p, &Hp); VecDuplicate(p, &Hq);
+    PetscRandom rnd;
+    PetscRandomCreate(g_comm, &rnd);
+    PetscRandomSetFromOptions(rnd);
+    VecSetRandom(p, rnd);
+    VecSetRandom(q, rnd);
+    PetscRandomDestroy(&rnd);
+    MatMult(H, p, Hp);
+    MatMult(H, q, Hq);
+    PetscScalar pHq, qHp;
+    VecDot(p, Hq, &pHq);
+    VecDot(q, Hp, &qHp);
+    PetscReal nHp;
+    VecNorm(Hp, NORM_2, &nHp);
+    if (g_rank == 0)
+      std::cout << "  check symmetry: |p'Hq - q'Hp| / |p'Hq| = "
+                << std::abs(PetscRealPart(pHq - qHp)) / std::abs(PetscRealPart(pHq)) << std::endl;
+
+    if (check_halo && use_halo)
+    {
+      BLocal Bf;
+      Bf.setup(KB, DB, CB, dinvB, is_all, nmB, m);
+      Vec yh, yf;
+      VecDuplicate(p, &yh); VecDuplicate(p, &yf);
+      MatMultTranspose(Bh.C, p, Bh.f); Bh.ramp_from_rest(Bh.f); MatMult(Bh.C, Bh.v, yh);
+      MatMultTranspose(Bf.C, p, Bf.f); Bf.ramp_from_rest(Bf.f); MatMult(Bf.C, Bf.v, yf);
+      const double d = rel(yh, yf);
+      if (g_rank == 0)
+        std::cout << "  check halo: ||C_B R_B C_B^T p (halo) - (full B)|| / ||full|| = " << d << std::endl;
+      if (d > 1e-12) die("halo R_B differs from full-B R_B: domain of dependence not captured");
+      Bf.destroy();
+      VecDestroy(&yh); VecDestroy(&yf);
+    }
+    if (has_dense)
+    {
+      Mat Hd = load_mat(dense_path);
+      Vec y;
+      VecDuplicate(p, &y);
+      MatMult(Hd, p, y);
+      const double d = rel(Hp, y);
+      if (g_rank == 0)
+        std::cout << "  check vs assembled H (" << dense_path << "): ||H_mf p - H p|| / ||H p|| = "
+                  << d << std::endl;
+      VecDestroy(&y);
+      MatDestroy(&Hd);
+    }
+    VecDestroy(&p); VecDestroy(&q); VecDestroy(&Hp); VecDestroy(&Hq);
+  }
+
+  // --------------------------------------------------- preconditioner
+  PCtx pctx;
+  {
+    std::string pm(pcmode);
+    pctx.mode = (pm == "sparse") ? 2 : (pm == "jacobi") ? 1 : (pm == "none") ? 0 : -1;
+    if (pctx.mode < 0) die("-ph_pc must be sparse, jacobi or none");
+    if (pctx.mode > 0)
+    {
+      Vec dA;
+      MatCreateVecs(MtA, &dA, NULL);
+      if (std::string(pcA) == "lump")
+      {
+        // row sums of M_A = Mtilde_A - beta dT^2 K_A - gamma dT D_A
+        Vec one;
+        VecDuplicate(dA, &one);
+        VecSet(one, 1.0);
+        Mat MA;
+        MatDuplicate(MtA, MAT_COPY_VALUES, &MA);
+        MatAXPY(MA, -nmA.beta * nmA.deltat * nmA.deltat, KA, DIFFERENT_NONZERO_PATTERN);
+        if (DA) MatAXPY(MA, -nmA.gamma * nmA.deltat, DA, DIFFERENT_NONZERO_PATTERN);
+        MatMult(MA, one, dA);
+        MatDestroy(&MA);
+        VecDestroy(&one);
+      }
+      else if (std::string(pcA) == "diag")
+        MatGetDiagonal(MtA, dA);
+      else
+        die("-ph_pc_A must be diag or lump");
+      VecReciprocal(dA);
+      Mat PA = cdct(CA, dA), PB = cdct(CB, dinvB);
+      MatScale(PA, nmA.gamma * nmA.deltat);
+      MatAXPY(PA, nmB.gamma * nmB.deltat * 0.5 * (m + 1.0), PB, DIFFERENT_NONZERO_PATTERN);
+      pctx.P = PA;
+      MatDestroy(&PB);
+      VecDestroy(&dA);
+      if (pctx.mode == 2)
+      {
+        KSPCreate(g_comm, &pctx.kspP);
+        KSPSetOptionsPrefix(pctx.kspP, "php_");
+        KSPSetOperators(pctx.kspP, pctx.P, pctx.P);
+        KSPSetType(pctx.kspP, KSPPREONLY);
+        PC pc;
+        KSPGetPC(pctx.kspP, &pc);
+        PCSetType(pc, PCCHOLESKY);
+        PCFactorSetMatSolverType(pc, MATSOLVERMUMPS);
+        KSPSetFromOptions(pctx.kspP);
+        KSPSetUp(pctx.kspP);
+      }
+      else
+      {
+        MatCreateVecs(pctx.P, &pctx.dinv, NULL);
+        MatGetDiagonal(pctx.P, pctx.dinv);
+        VecReciprocal(pctx.dinv);
+      }
+      MatInfo info;
+      MatGetInfo(pctx.P, MAT_GLOBAL_SUM, &info);
+      if (g_rank == 0)
+        std::cout << "  preconditioner P: " << L << " x " << L << ", nnz " << (long) info.nz_used
+                  << " (" << 100.0 * info.nz_used / ((double) L * L) << " % dense)" << std::endl;
+    }
+  }
+
+  KSP kspH;
+  KSPCreate(g_comm, &kspH);
+  KSPSetOptionsPrefix(kspH, "h_");
+  KSPSetOperators(kspH, H, H);
+  KSPSetType(kspH, KSPCG);
+  {
+    PC pc;
+    KSPGetPC(kspH, &pc);
+    PCSetType(pc, PCSHELL);
+    PCShellSetContext(pc, &pctx);
+    PCShellSetApply(pc, P_apply);
+    PCShellSetName(pc, "PH mediator preconditioner");
+  }
+  KSPSetTolerances(kspH, rtol, 0.0, PETSC_DEFAULT, 2000);
+  KSPSetInitialGuessNonzero(kspH, PETSC_TRUE);
+  KSPSetResidualHistory(kspH, NULL, PETSC_DECIDE, PETSC_TRUE);
+  KSPSetFromOptions(kspH);
+  {
+    KSPType kt;
+    KSPGetType(kspH, &kt);
+    // converge on the true (unpreconditioned) residual of the interface problem
+    if (std::string(kt) == KSPCG || std::string(kt) == KSPFCG)
+      KSPSetNormType(kspH, KSP_NORM_UNPRECONDITIONED);
+    if (g_rank == 0) std::cout << "  interface Krylov solver: " << kt << std::endl;
+  }
+
+  PetscTime(&t_now);
+  if (g_rank == 0) std::cout << "  setup done in " << t_now - t_start << " s\n" << std::endl;
+
+  // ------------------------------------------------------- state
+  Vec uA, vA, aA, uAp, vAp, rA, tA2, wA;
+  MatCreateVecs(MtA, &uA, NULL);
+  for (Vec* w : {&vA, &aA, &uAp, &vAp, &rA, &tA2, &wA}) VecDuplicate(uA, w);
+  Vec uB, vB, aB, upB, vpB, rB, tB, lamB, fB;
+  MatCreateVecs(MtB, &uB, NULL);
+  for (Vec* w : {&vB, &aB, &upB, &vpB, &rB, &tB, &lamB, &fB}) VecDuplicate(uB, w);
+  for (Vec w : {uA, vA, aA, uB, vB, aB}) VecZeroEntries(w);
+
+  Vec lam, lam0, lamm1, b, b0, bm1, x0, Hx0, gapv, cav, d, Hd;
+  VecDuplicate(hc.yB, &lam);
+  for (Vec* w : {&lam0, &lamm1, &b, &b0, &bm1, &x0, &Hx0, &gapv, &cav, &d, &Hd}) VecDuplicate(lam, w);
+  for (Vec w : {lam, lam0, lamm1, b0, bm1}) VecZeroEntries(w);
+  int n_hist = 0;
+  std::deque<Vec> W, HW;
+
+  std::ofstream fgap, fcg;
+  if (g_rank == 0)
+  {
+    fgap.open(outdir + "/ph_gap.dat");
+    fgap.precision(10);
+    fcg.open(outdir + "/ph_cg.dat");
+    fcg << "# step its guess_resid(rel) final_resid(rel) H_products recycle_dim wall_s" << std::endl;
+  }
+  auto out = [&](int idx) {
+    const std::string R = outdir + "/results/";
+    write_vec(uA, R + "disp_A_" + std::to_string(idx) + ".petscvec");
+    write_vec(vA, R + "speed_A_" + std::to_string(idx) + ".petscvec");
+    write_vec(uB, R + "disp_B_" + std::to_string(idx) + ".petscvec");
+    write_vec(vB, R + "speed_B_" + std::to_string(idx) + ".petscvec");
+  };
+  out(0);
+
+  // Newmark step of a full model: (u,v,a) <- step under rhs F, solver S
+  auto newmark_B_full = [&](Vec F) {
+    VecCopy(uB, upB); VecAXPY(upB, nmB.deltat, vB); VecAXPY(upB, (0.5 - nmB.beta) * nmB.deltat * nmB.deltat, aB);
+    VecCopy(vB, vpB); VecAXPY(vpB, (1.0 - nmB.gamma) * nmB.deltat, aB);
+    MatMult(KB, upB, rB); VecAYPX(rB, -1.0, F);
+    if (DB) { MatMult(DB, vpB, tB); VecAXPY(rB, -1.0, tB); }
+    if (kspB) KSPSolve(kspB, rB, aB);
+    else      VecPointwiseMult(aB, dinvB, rB);
+    VecWAXPY(uB, nmB.beta * nmB.deltat * nmB.deltat, aB, upB);
+    VecWAXPY(vB, nmB.gamma * nmB.deltat, aB, vpB);
+  };
+
+  long total_its = 0;
+  PetscLogDouble t_loop0;
+  PetscTime(&t_loop0);
+
+  for (int n = 0; n < nsteps; ++n)
+  {
+    PetscLogDouble ts;
+    PetscTime(&ts);
+    const double t0 = n * nmA.deltat;
+
+    // ---------------- FREE A: one implicit step, physical load at t_{n+1}
+    VecCopy(uA, uAp); VecAXPY(uAp, nmA.deltat, vA); VecAXPY(uAp, (0.5 - nmA.beta) * nmA.deltat * nmA.deltat, aA);
+    VecCopy(vA, vAp); VecAXPY(vAp, (1.0 - nmA.gamma) * nmA.deltat, aA);
+    MatMult(KA, uAp, rA); VecScale(rA, -1.0);
+    if (DA) { MatMult(DA, vAp, tA2); VecAXPY(rA, -1.0, tA2); }
+    VecAXPY(rA, serA.at(t0 + nmA.deltat), modalA);
+    KSPSolve(kspA, rA, aA);
+    VecWAXPY(uA, nmA.beta * nmA.deltat * nmA.deltat, aA, uAp);
+    VecWAXPY(vA, nmA.gamma * nmA.deltat, aA, vAp);
+
+    // ---------------- FREE B: m explicit steps, load + (1 - j/m) C_B^T Lambda^0
+    MatMultTranspose(CB, lam0, lamB);
+    for (int j = 1; j <= m; ++j)
+    {
+      VecCopy(modalB, fB);
+      VecScale(fB, serB.at(t0 + j * nmB.deltat));
+      VecAXPY(fB, 1.0 - (double) j / m, lamB);
+      newmark_B_full(fB);
+    }
+
+    // ---------------- interface problem  H Lambda = b = C_A v_A - C_B v_B
+    MatMult(CA, vA, b);
+    MatMult(CB, vB, gapv);
+    VecAXPY(b, -1.0, gapv);
+    PetscReal nb;
+    VecNorm(b, NORM_2, &nb);
+
+    // warm start: x0 = 2 Lambda^0 - Lambda^-1.  Its H-product 2 b^0 - b^-1 is
+    // only an ESTIMATE (each b^k = H Lambda^k to rtol): it is used to build the
+    // guess, never to decide convergence - KSPSolve always runs and measures
+    // the true residual b - H x0 at iteration 0.
+    if (n_hist >= 2)
+    { VecAXPBYPCZ(x0, 2.0, -1.0, 0.0, lam0, lamm1); VecAXPBYPCZ(Hx0, 2.0, -1.0, 0.0, b0, bm1); }
+    else if (n_hist == 1)
+    { VecCopy(lam0, x0); VecCopy(b0, Hx0); }
+    else
+    { VecZeroEntries(x0); VecZeroEntries(Hx0); }
+
+    // recycling: Galerkin projection on span(W), W'HW = I, modified Gram-Schmidt
+    // on the residual estimate (HW is exact: every column was formed by H)
+    VecWAXPY(d, -1.0, Hx0, b);
+    for (size_t i = 0; i < W.size(); ++i)
+    {
+      PetscScalar c;
+      VecDot(W[i], d, &c);
+      VecAXPY(x0, c, W[i]);
+      VecAXPY(d, -c, HW[i]);
+    }
+
+    VecCopy(x0, lam);
+    PetscInt its = 0;
+    PetscReal nr0 = 0.0, nrf = 0.0;
+    if (nb > 0)
+    {
+      // PETSc's default test is ||b - H x|| <= rtol ||b|| (baseline ||b||)
+      KSPSolve(kspH, b, lam);
+      KSPConvergedReason reason;
+      KSPGetConvergedReason(kspH, &reason);
+      KSPGetIterationNumber(kspH, &its);
+      KSPGetResidualNorm(kspH, &nrf);
+      const PetscReal* hist;
+      PetscInt nhist;
+      KSPGetResidualHistory(kspH, &hist, &nhist);
+      nr0 = nhist > 0 ? hist[0] : nrf;          // TRUE residual of the guess
+      if (reason < 0) die("interface CG diverged at step " + std::to_string(n + 1)
+                          + " (reason " + std::to_string((int) reason) + ")");
+
+      // add the increment to the recycle space, with an EXACT H-product
+      // (one extra H application per step), MGS twice in the H-inner product,
+      // and a relative guard against increments that are only solver noise
+      if (recycle_max > 0 && its > 0)
+      {
+        VecWAXPY(d, -1.0, x0, lam);
+        for (int pass = 0; pass < 2; ++pass)
+          for (size_t i = 0; i < W.size(); ++i)
+          {
+            PetscScalar c;
+            VecDot(HW[i], d, &c);
+            VecAXPY(d, -c, W[i]);
+          }
+        MatMult(H, d, Hd);
+        PetscScalar dHd, lamb;
+        VecDot(d, Hd, &dHd);
+        VecDot(lam, b, &lamb);                   // ~ ||Lambda||_H^2
+        if (PetscRealPart(dHd) > recycle_tol * std::abs(PetscRealPart(lamb)))
+        {
+          const double s = 1.0 / std::sqrt(PetscRealPart(dHd));
+          Vec w, hw;
+          VecDuplicate(d, &w); VecDuplicate(d, &hw);
+          VecCopy(d, w); VecScale(w, s);
+          VecCopy(Hd, hw); VecScale(hw, s);
+          if ((PetscInt) W.size() >= recycle_max)
+          { VecDestroy(&W.front()); VecDestroy(&HW.front()); W.pop_front(); HW.pop_front(); }
+          W.push_back(w); HW.push_back(hw);
+        }
+      }
+    }
+    total_its += its;
+
+    // ---------------- CORRECT A:  U_A = V_A - W_A,  W_A from rest, C_A^T Lambda
+    MatMultTranspose(CA, lam, rA);
+    KSPSolve(kspA, rA, wA);
+    VecAXPY(uA, -nmA.beta * nmA.deltat * nmA.deltat, wA);
+    VecAXPY(vA, -nmA.gamma * nmA.deltat, wA);
+    VecAXPY(aA, -1.0, wA);
+
+    // ---------------- CORRECT B:  U_B = V_B + W_B, m ramped steps on the halo
+    MatMultTranspose(Bh.C, lam, Bh.f);
+    Bh.ramp_from_rest(Bh.f);
+    {
+      Vec sub;
+      VecGetSubVector(uB, is_halo, &sub); VecAXPY(sub, 1.0, Bh.u); VecRestoreSubVector(uB, is_halo, &sub);
+      VecGetSubVector(vB, is_halo, &sub); VecAXPY(sub, 1.0, Bh.v); VecRestoreSubVector(vB, is_halo, &sub);
+      VecGetSubVector(aB, is_halo, &sub); VecAXPY(sub, 1.0, Bh.a); VecRestoreSubVector(aB, is_halo, &sub);
+    }
+
+    // ---------------- corrected gap, history
+    MatMult(CA, vA, cav);
+    MatMult(CB, vB, gapv);
+    VecAYPX(gapv, -1.0, cav);
+    PetscReal ng, nc;
+    VecNorm(gapv, NORM_2, &ng);
+    VecNorm(cav, NORM_2, &nc);
+    VecCopy(lam0, lamm1); VecCopy(lam, lam0);
+    VecCopy(b0, bm1);     VecCopy(b, b0);
+    n_hist = std::min(n_hist + 1, 2);
+
+    out((n + 1) * m);
+    PetscLogDouble te;
+    PetscTime(&te);
+    if (g_rank == 0)
+    {
+      fgap << n + 1 << " " << ng << " " << nc << std::endl;
+      fcg << n + 1 << " " << its << " " << (nb > 0 ? nr0 / nb : 0.0) << " "
+          << (nb > 0 ? nrf / nb : 0.0) << " " << hc.n_apply << " " << W.size() << " "
+          << te - ts << std::endl;
+      std::printf("  step %3d  t = %.4f  CG its %3d  guess %.2e -> %.2e   gap/|C_A v_A| %.2e   %.2f s\n",
+                  n + 1, (n + 1) * nmA.deltat, (int) its, nb > 0 ? nr0 / nb : 0.0,
+                  nb > 0 ? nrf / nb : 0.0, nc > 0 ? ng / nc : 0.0, te - ts);
+      std::fflush(stdout);
+    }
+  }
+
+  PetscTime(&t_now);
+  if (g_rank == 0)
+    std::cout << "\n[PH-mf] " << nsteps << " coarse steps in " << t_now - t_loop0
+              << " s (setup " << t_loop0 - t_start << " s), " << total_its
+              << " CG iterations, " << hc.n_apply << " H products" << std::endl;
+
+  // ------------------------------------------------------- clean up
+  for (Vec& w : W) VecDestroy(&w);
+  for (Vec& w : HW) VecDestroy(&w);
+  for (Vec* w : {&uA, &vA, &aA, &uAp, &vAp, &rA, &tA2, &wA, &uB, &vB, &aB, &upB, &vpB, &rB, &tB, &lamB, &fB,
+                 &lam, &lam0, &lamm1, &b, &b0, &bm1, &x0, &Hx0, &gapv, &cav, &d, &Hd,
+                 &hc.tA, &hc.sA, &hc.yB, &dB, &dinvB, &modalA, &modalB})
+    VecDestroy(w);
+  Bh.destroy();
+  KSPDestroy(&kspH);
+  KSPDestroy(&kspA);
+  if (kspB) KSPDestroy(&kspB);
+  if (pctx.kspP) KSPDestroy(&pctx.kspP);
+  if (pctx.P) MatDestroy(&pctx.P);
+  if (pctx.dinv) VecDestroy(&pctx.dinv);
+  MatDestroy(&H);
+  for (Mat* M : {&MtA, &KA, &MtB, &KB, &CA, &CB}) MatDestroy(M);
+  if (DA) MatDestroy(&DA);
+  if (DB) MatDestroy(&DB);
+  ISDestroy(&is_all);
+  ISDestroy(&is_halo);
+  return 0;
+}

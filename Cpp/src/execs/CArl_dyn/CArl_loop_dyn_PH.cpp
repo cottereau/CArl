@@ -223,10 +223,17 @@ int main(int argc, char** argv)
     Dyn_op.move_to_prev_A();
     Dyn_op.delete_A_this_vector();
 
-    Dyn_op.prepare_A_next_force(&Dyn_op.vector_A, index, m,
-        input_params.force_prepare_method, input_params.force_prepare_params,
-        input_params.newmark_B.deltat);
-    Dyn_op.rhs_free(&input_params.newmark_A, &Dyn_op.vector_A, &input_params.matrix_A);
+    // after the last coarse step there is no next load to prepare (it would
+    // ask the time series for t_end + dT_A)
+    if (p.outer_loop_progression + 1 < input_params.outer_loop_times)
+    {
+      Dyn_op.prepare_A_next_force(&Dyn_op.vector_A, index, m,
+          input_params.force_prepare_method, input_params.force_prepare_params,
+          input_params.newmark_B.deltat);
+      Dyn_op.rhs_free(&input_params.newmark_A, &Dyn_op.vector_A, &input_params.matrix_A);
+    }
+    else if (rank == 0)
+      std::cout << "   last coarse step: next load of A not prepared" << std::endl;
 
     p.outer_loop_progression = p.outer_loop_progression + 1;
     p.inner_loop_progression = 0;
@@ -256,12 +263,15 @@ int main(int argc, char** argv)
     Dyn_op.ph_commit_B_state(&Dyn_op.vector_B);
     Dyn_op.delete_B_this_vector();
     Dyn_op.delete_coupling_vector();
-    Dyn_op.prepare_B_next_force(&Dyn_op.vector_B, index,
-        input_params.force_prepare_method, input_params.force_prepare_params,
-        input_params.newmark_B.deltat);
-    Dyn_op.rhs_free(&input_params.newmark_B, &Dyn_op.vector_B, &input_params.matrix_B);
-    if (input_params.bPHLambda0)
-      Dyn_op.ph_add_lambda0_to_B_rhs(1, m, &input_params.matrix_B, &Dyn_op.vector_B);
+    if (pl.outer_loop_progression + 1 < input_params.outer_loop_times)
+    {
+      Dyn_op.prepare_B_next_force(&Dyn_op.vector_B, index,
+          input_params.force_prepare_method, input_params.force_prepare_params,
+          input_params.newmark_B.deltat);
+      Dyn_op.rhs_free(&input_params.newmark_B, &Dyn_op.vector_B, &input_params.matrix_B);
+      if (input_params.bPHLambda0)
+        Dyn_op.ph_add_lambda0_to_B_rhs(1, m, &input_params.matrix_B, &Dyn_op.vector_B);
+    }
 
     pl.inner_loop_progression = m;
     pl.outer_loop_progression = pl.outer_loop_progression + 1;
@@ -317,13 +327,16 @@ int main(int argc, char** argv)
       Dyn_op.ph_commit_B_state(&Dyn_op.vector_B);
       Dyn_op.delete_B_this_vector();
       Dyn_op.delete_coupling_vector();
-      Dyn_op.prepare_B_next_force(&Dyn_op.vector_B, index,
-          input_params.force_prepare_method, input_params.force_prepare_params,
-          input_params.newmark_B.deltat);
-      // the S_1 term of the NEXT coarse step is added by the next Afree
-      Dyn_op.rhs_free(&input_params.newmark_B, &Dyn_op.vector_B, &input_params.matrix_B);
-      if (input_params.bPHLambda0)
-        Dyn_op.ph_add_lambda0_to_B_rhs(1, m, &input_params.matrix_B, &Dyn_op.vector_B);
+      if (pl.outer_loop_progression + 1 < input_params.outer_loop_times)
+      {
+        Dyn_op.prepare_B_next_force(&Dyn_op.vector_B, index,
+            input_params.force_prepare_method, input_params.force_prepare_params,
+            input_params.newmark_B.deltat);
+        // the S_1 term of the NEXT coarse step is added by the next Afree
+        Dyn_op.rhs_free(&input_params.newmark_B, &Dyn_op.vector_B, &input_params.matrix_B);
+        if (input_params.bPHLambda0)
+          Dyn_op.ph_add_lambda0_to_B_rhs(1, m, &input_params.matrix_B, &Dyn_op.vector_B);
+      }
     }
 
     pl.inner_loop_progression = j;

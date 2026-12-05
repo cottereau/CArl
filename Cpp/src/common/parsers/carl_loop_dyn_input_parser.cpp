@@ -421,7 +421,7 @@ void get_input_params(GetPot& field_parser,
     homemade_error_msg("[Newmark Parameter]ERROR! Delta t for A is not the integer multiple of Delta t for B, please reset and restart the calculation from beginning!");
   }
   
-  input_params.outer_loop_times=std::max((int)(input_params.simulation_duration/input_params.newmark_A.deltat),1);
+  input_params.outer_loop_times=std::max((int)std::lround(input_params.simulation_duration/input_params.newmark_A.deltat),1);
 
   if (is_multiple(input_params.simulation_duration,input_params.newmark_A.deltat)==false){
     input_params.simulation_duration = input_params.outer_loop_times*input_params.newmark_A.deltat;

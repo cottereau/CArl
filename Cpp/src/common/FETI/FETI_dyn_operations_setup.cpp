@@ -243,7 +243,14 @@ namespace carl
 				this_scaling_factor = values.at(std::distance(times.begin(), it_this));
 				std::cout << "done!" <<std::endl;
 			}else{
-				homemade_error_msg("[CArl Error] Time"+std::to_string(small_deltat*index)+"can't be find in the time series file.");
+				{ // out of range: one clean message and a collective abort (std::exit on
+				  // every rank used to tear libMesh/PETSc down mid-flight -> SEGV)
+				  if (m_comm.rank() == 0)
+				    std::cerr << "[CArl Error] load time " << small_deltat*index << " s is outside the time series "
+				              << time_series_file << " (" << (times.empty() ? 0.0 : times.front()) << " .. "
+				              << (times.empty() ? 0.0 : times.back()) << " s). Extend the series past the last "
+				              << "coarse step + dT_A." << std::endl;
+				  MPI_Abort(m_comm.get(), 2); }
 			}
 
 			std::cout << "Force preparation: Get scaling factor at "<< small_deltat*(index+timestep) << "without interpolation ...";
@@ -252,7 +259,14 @@ namespace carl
 				next_scaling_factor = values.at(std::distance(times.begin(), it_next));
 				std::cout << "done!" <<std::endl;
 			}else{
-				homemade_error_msg("[CArl Error] Time"+std::to_string(small_deltat*(index+timestep))+"can't be find in the time series file.");
+				{ // out of range: one clean message and a collective abort (std::exit on
+				  // every rank used to tear libMesh/PETSc down mid-flight -> SEGV)
+				  if (m_comm.rank() == 0)
+				    std::cerr << "[CArl Error] load time " << small_deltat*(index+timestep) << " s is outside the time series "
+				              << time_series_file << " (" << (times.empty() ? 0.0 : times.front()) << " .. "
+				              << (times.empty() ? 0.0 : times.back()) << " s). Extend the series past the last "
+				              << "coarse step + dT_A." << std::endl;
+				  MPI_Abort(m_comm.get(), 2); }
 			}
 		}else if(intepolation_method == carl::ForceInterpolationMethod::NEAREST){
 
