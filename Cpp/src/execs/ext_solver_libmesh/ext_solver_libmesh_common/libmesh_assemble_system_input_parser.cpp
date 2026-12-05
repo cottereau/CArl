@@ -81,6 +81,13 @@ void get_input_params(GetPot& field_parser,libmesh_assemble_input_params& input_
 
   // CArl-SSI: opt-in lumped mass, off unless the key is present
   input_params.lumped_mass = field_parser.search(1, "LumpedMass");
+  input_params.quadrature_gll = false;
+  if (field_parser.search(1, "Quadrature"))
+  {
+    const std::string q = field_parser.next(std::string("Gauss"));
+    if (q == "GaussLobatto") input_params.quadrature_gll = true;
+    else if (q != "Gauss") homemade_error_msg("Quadrature must be Gauss or GaussLobatto, got " + q);
+  }
 
   if (field_parser.search(1,"Dynamic")) {
     input_params.dynamic_analysis = true;

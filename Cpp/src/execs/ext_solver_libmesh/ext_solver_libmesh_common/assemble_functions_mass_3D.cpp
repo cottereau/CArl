@@ -14,6 +14,23 @@ using namespace libMesh;
 static bool s_lump_mass = false;
 void set_mass_lumping(bool lump) { s_lump_mass = lump; }
 
+// CArl-SSI: quadrature switch.  Default: QGauss of fe_type.default_quadrature_order()
+// (unchanged behaviour).  "Quadrature GaussLobatto": QGaussLobatto of order 2p-1,
+// i.e. the p+1 GLL nodes per direction = SEM3D's collocation rule (at p = 1 the
+// element nodes: diagonal mass, SEM3D's under-integrated stiffness).
+static bool s_quad_gll = false;
+void set_quadrature_gll(bool gll) { s_quad_gll = gll; }
+bool quadrature_gll() { return s_quad_gll; }
+std::unique_ptr<libMesh::QBase> carl_build_qrule(unsigned int dim, const libMesh::FEType& fe_type)
+{
+  if (s_quad_gll)
+  {
+    const int p = static_cast<int>(fe_type.order.get_order());
+    return std::unique_ptr<libMesh::QBase>(new libMesh::QGaussLobatto(dim, static_cast<libMesh::Order>(2 * p - 1)));
+  }
+  return std::unique_ptr<libMesh::QBase>(new libMesh::QGauss(dim, fe_type.default_quadrature_order()));
+}
+
 static void lump_rows(libMesh::DenseSubMatrix<libMesh::Number>& SubM, const unsigned int n)
 {
   for (unsigned int iii = 0; iii < n; iii++)
@@ -120,12 +137,12 @@ void assemble_dynamic_elasticity_with_weight(libMesh::EquationSystems& es,
   // Set up pointers to FEBase's of dimension dim and FE type fe_type
   // -> 3D elements
   std::unique_ptr<libMesh::FEBase> fe (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qrule (dim, fe_type.default_quadrature_order());
+  auto qrule_ptr = carl_build_qrule(dim, fe_type); libMesh::QBase& qrule = *qrule_ptr;
   fe->attach_quadrature_rule (&qrule);
 
   // -> Faces
   std::unique_ptr<libMesh::FEBase> fe_face (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qface(dim-1, fe_type.default_quadrature_order());
+  auto qface_ptr = carl_build_qrule(dim-1, fe_type); libMesh::QBase& qface = *qface_ptr;
   fe_face->attach_quadrature_rule (&qface);
 
   // Jacobian
@@ -403,12 +420,12 @@ void assemble_dynamic_elasticity_with_weight_and_traction(libMesh::EquationSyste
   // Set up pointers to FEBase's of dimension dim and FE type fe_type
   // -> 3D elements
   std::unique_ptr<libMesh::FEBase> fe (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qrule (dim, fe_type.default_quadrature_order());
+  auto qrule_ptr = carl_build_qrule(dim, fe_type); libMesh::QBase& qrule = *qrule_ptr;
   fe->attach_quadrature_rule (&qrule);
 
   // -> Faces
   std::unique_ptr<libMesh::FEBase> fe_face (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qface(dim-1, fe_type.default_quadrature_order());
+  auto qface_ptr = carl_build_qrule(dim-1, fe_type); libMesh::QBase& qface = *qface_ptr;
   fe_face->attach_quadrature_rule (&qface);
 
   // -> Face traction
@@ -724,12 +741,12 @@ int traction_boundary_id, std::vector<double> traction_density, carl::NewmarkPar
   // Set up pointers to FEBase's of dimension dim and FE type fe_type
   // -> 3D elements
   std::unique_ptr<libMesh::FEBase> fe (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qrule (dim, fe_type.default_quadrature_order());
+  auto qrule_ptr = carl_build_qrule(dim, fe_type); libMesh::QBase& qrule = *qrule_ptr;
   fe->attach_quadrature_rule (&qrule);
 
   // -> Faces
   std::unique_ptr<libMesh::FEBase> fe_face (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qface(dim-1, fe_type.default_quadrature_order());
+  auto qface_ptr = carl_build_qrule(dim-1, fe_type); libMesh::QBase& qface = *qface_ptr;
   fe_face->attach_quadrature_rule (&qface);
 
   // -> Face traction
@@ -1179,12 +1196,12 @@ void assemble_matrices_dynamic_with_weight(  libMesh::EquationSystems& es,
   // Set up pointers to FEBase's of dimension dim and FE type fe_type
   // -> 3D elements
   std::unique_ptr<libMesh::FEBase> fe (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qrule (dim, fe_type.default_quadrature_order()); // Gauss quadrature
+  auto qrule_ptr = carl_build_qrule(dim, fe_type); libMesh::QBase& qrule = *qrule_ptr; // Gauss quadrature
   fe->attach_quadrature_rule (&qrule); // Tell the finite element object to use our quadrature rule.
 
   // -> Faces
   std::unique_ptr<libMesh::FEBase> fe_face (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qface(dim-1, fe_type.default_quadrature_order());
+  auto qface_ptr = carl_build_qrule(dim-1, fe_type); libMesh::QBase& qface = *qface_ptr;
   fe_face->attach_quadrature_rule (&qface);
   
   // Jacobian

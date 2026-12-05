@@ -1,6 +1,10 @@
 #ifndef ASSEMBLE_FUNCTIONS_MASS_3D_H_
 #define ASSEMBLE_FUNCTIONS_MASS_3D_H_
 
+#include <memory>
+#include "libmesh/fe_type.h"
+#include "libmesh/quadrature_gauss.h"
+#include "libmesh/quadrature_gauss_lobatto.h"
 #include "common_header_ext_solver_libmesh.h"
 #include "common_assemble_functions_elasticity_3D.h"
 #include "weight_parameter_function.h"
@@ -21,6 +25,12 @@ void Update_SubM(libMesh::DenseSubMatrix<libMesh::Number>& SubM,
 /// CArl-SSI: switch row-sum lumping of the element mass on or off for the
 /// dynamic assemblers below (default off).
 void set_mass_lumping(bool lump);
+
+/// CArl-SSI: quadrature switch (key "Quadrature GaussLobatto"): GLL nodes of the
+/// element order instead of the default Gauss rule; carl_build_qrule() builds it.
+void set_quadrature_gll(bool gll);
+bool quadrature_gll();
+std::unique_ptr<libMesh::QBase> carl_build_qrule(unsigned int dim, const libMesh::FEType& fe_type);
 
 void Update_SubC(libMesh::DenseSubMatrix<libMesh::Number>& SubC,
   libMesh::DenseSubMatrix<libMesh::Number>& SubK,

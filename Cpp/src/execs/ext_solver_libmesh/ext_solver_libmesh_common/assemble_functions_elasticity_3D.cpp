@@ -1,3 +1,4 @@
+#include "assemble_functions_mass_3D.h"
 #include "assemble_functions_elasticity_3D.h"
 #include <map>
 #include <sstream>
@@ -289,12 +290,12 @@ void assemble_elasticity_with_weight(libMesh::EquationSystems& es,
   // Set up pointers to FEBase's of dimension dim and FE type fe_type
   // -> 3D elements
   std::unique_ptr<libMesh::FEBase> fe (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qrule (dim, fe_type.default_quadrature_order());
+  auto qrule_ptr = carl_build_qrule(dim, fe_type); libMesh::QBase& qrule = *qrule_ptr;
   fe->attach_quadrature_rule (&qrule);
 
   // -> Faces
   std::unique_ptr<libMesh::FEBase> fe_face (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qface(dim-1, fe_type.default_quadrature_order());
+  auto qface_ptr = carl_build_qrule(dim-1, fe_type); libMesh::QBase& qface = *qface_ptr;
   fe_face->attach_quadrature_rule (&qface);
 
   // Jacobian
@@ -473,12 +474,12 @@ void assemble_elasticity_with_weight_and_traction(libMesh::EquationSystems& es,
   // Set up pointers to FEBase's of dimension dim and FE type fe_type
   // -> 3D elements
   std::unique_ptr<libMesh::FEBase> fe (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qrule (dim, fe_type.default_quadrature_order());
+  auto qrule_ptr = carl_build_qrule(dim, fe_type); libMesh::QBase& qrule = *qrule_ptr;
   fe->attach_quadrature_rule (&qrule);
 
   // -> Faces
   std::unique_ptr<libMesh::FEBase> fe_face (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qface(dim-1, fe_type.default_quadrature_order());
+  auto qface_ptr = carl_build_qrule(dim-1, fe_type); libMesh::QBase& qface = *qface_ptr;
   fe_face->attach_quadrature_rule (&qface);
 
   // -> Face traction
@@ -689,12 +690,12 @@ void assemble_elasticity_heterogeneous_with_weight( libMesh::EquationSystems& es
   // Set up pointers to FEBase's of dimension dim and FE type fe_type
   // -> 3D elements
   std::unique_ptr<libMesh::FEBase> fe (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qrule (dim, fe_type.default_quadrature_order());
+  auto qrule_ptr = carl_build_qrule(dim, fe_type); libMesh::QBase& qrule = *qrule_ptr;
   fe->attach_quadrature_rule (&qrule);
 
   // -> Faces
   std::unique_ptr<libMesh::FEBase> fe_face (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qface(dim-1, fe_type.default_quadrature_order());
+  auto qface_ptr = carl_build_qrule(dim-1, fe_type); libMesh::QBase& qface = *qface_ptr;
   fe_face->attach_quadrature_rule (&qface);
 
   // Jacobian
@@ -870,7 +871,7 @@ void compute_stresses(libMesh::EquationSystems& es)
 
   // Build a FE to be used here and attach a default quadrature
   std::unique_ptr<libMesh::FEBase> fe (libMesh::FEBase::build(dim, fe_type));
-  libMesh::QGauss qrule (dim, fe_type.default_quadrature_order());
+  auto qrule_ptr = carl_build_qrule(dim, fe_type); libMesh::QBase& qrule = *qrule_ptr;
   fe->attach_quadrature_rule (&qrule);
 
   // - Stress variables

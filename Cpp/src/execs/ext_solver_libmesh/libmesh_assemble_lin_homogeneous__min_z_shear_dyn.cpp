@@ -78,6 +78,8 @@ int main(int argc, char** argv) {
   // Getting parsing argument from all file
   get_input_params(field_parser, input_params);
   set_mass_lumping(input_params.lumped_mass);   // CArl-SSI
+  set_quadrature_gll(input_params.quadrature_gll);   // CArl-SSI
+  if (input_params.quadrature_gll) libMesh::out << "[CArl-SSI] Gauss-Lobatto (GLL) quadrature" << std::endl;
   if (input_params.lumped_mass) libMesh::out << "[CArl-SSI] lumped (diagonal) mass" << std::endl;
 
   // Check libMesh installation dimension
