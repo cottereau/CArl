@@ -131,17 +131,36 @@ void geo_map(const libMesh::Elem* e, const Point& xi, Point& x, libMesh::RealTen
   }
 }
 
-// Newton inverse map (the element's own geometric map); returns false if outside
+// Damped Newton inverse map (the element's own geometric map); returns false if outside
 bool inverse(const libMesh::Elem* e, const Point& x, Point& xi, Real tol = 1e-12)
 {
-  xi = libMesh::FEMap::inverse_map(3, e, x, 1e-14, /*secure*/ false);
+  // Use a safe loose tolerance in libMesh (1e-14 can trigger sentinel blow-up on HEX27)
+  xi = libMesh::FEMap::inverse_map(3, e, x, 1e-6, /*secure*/ false);
+  if (!std::isfinite(xi(0)) || !std::isfinite(xi(1)) || !std::isfinite(xi(2)) ||
+      !libMesh::FEInterface::on_reference_element(xi, e->type(), 0.5))
+  {
+    const bool is_tet = (e->type() == libMesh::TET4 || e->type() == libMesh::TET10);
+    xi = is_tet ? Point(0.25, 0.25, 0.25) : Point(0.0, 0.0, 0.0);
+  }
+  const Real target = 1e-13 * (1.0 + x.norm());
   Point y; libMesh::RealTensor J;
-  for (int it = 0; it < 20; ++it)             // polish (libMesh's tolerance is relative to h)
+  for (int it = 0; it < 25; ++it)
   {
     geo_map(e, xi, y, J);
     Point r = x - y;
-    if (r.norm() < 1e-15 * (1 + x.norm())) break;
-    xi += J.inverse() * r;
+    const Real rn = r.norm();
+    if (rn <= target) break;
+    const Real det = J.det();
+    if (!std::isfinite(det) || std::abs(det) < 1e-30) break;
+    Point dxi = J.inverse() * r;
+    Real alpha = 1.0;
+    for (int ls = 0; ls < 8; ++ls)
+    {
+      Point xi_try = xi + alpha * dxi, y_try; libMesh::RealTensor J_try;
+      geo_map(e, xi_try, y_try, J_try);
+      if ((x - y_try).norm() < rn || alpha <= 1.0 / 128.0) { xi = xi_try; break; }
+      alpha *= 0.5;
+    }
   }
   return libMesh::FEInterface::on_reference_element(xi, e->type(), tol);
 }

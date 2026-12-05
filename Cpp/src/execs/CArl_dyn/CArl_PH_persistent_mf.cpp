@@ -47,6 +47,7 @@
 #include "carl_loop_dyn_force_parser.h"
 #include <sys/stat.h>
 #include <cerrno>
+#include <cstdint>
 namespace {
 // mkdir -p without fork(): std::system() is unreliable inside MPI ranks (Cray MPICH)
 bool mkdir_p(const std::string& path)
@@ -76,7 +77,7 @@ int g_rank = 0;
 void die(const std::string& msg)
 {
   if (g_rank == 0) std::cerr << "[PH-mf] ERROR: " << msg << std::endl;
-  MPI_Abort(g_comm, 3);
+  MPI_Abort(MPI_COMM_WORLD, 3);
 }
 
 bool exists(const std::string& p)
@@ -240,8 +241,150 @@ struct BLocal
 
   void destroy()
   {
-    MatDestroy(&K); if (D) MatDestroy(&D); MatDestroy(&C);
-    for (Vec* w : {&dinv, &u, &v, &a, &up, &vp, &rhs, &tmp, &f}) VecDestroy(w);
+    if (K) MatDestroy(&K); if (D) MatDestroy(&D); if (C) MatDestroy(&C);
+    for (Vec* w : {&dinv, &u, &v, &a, &up, &vp, &rhs, &tmp, &f}) if (*w) VecDestroy(w);
+  }
+};
+
+// ------------------------------------------------ MPMD SEM3D client (model B)
+//  Protocol with sem3d_carl.exe over inter-communicator (CArl rank 0 <-> SEM3D rank 0):
+//    startup: recv hdr[3]={L, n_band_nodes, m} (tag 100), dt (tag 101), dinvB_band (tag 102)
+//    commands (tag 200): 0=STOP, 1=FREE, 2=APPLY, 3=CORRECT
+struct Sem3DB
+{
+  MPI_Comm inter = MPI_COMM_NULL;
+  VecScatter scat0 = NULL;
+  Vec vseq = NULL;
+  PetscInt L = 0;
+  std::vector<double> buf;
+
+  void setup(MPI_Comm inter_, Vec vec_L)
+  {
+    inter = inter_;
+    VecGetSize(vec_L, &L);
+    VecScatterCreateToZero(vec_L, &scat0, &vseq);
+    if (g_rank == 0) buf.resize((size_t) L);
+  }
+
+  void handshake(Mat CB, Vec* dinvB_out, double dt_B, int m)
+  {
+    int32_t hdr[3] = {0, 0, 0};
+    double dt_sem = 0.0;
+    if (g_rank == 0)
+    {
+      MPI_Recv(hdr, 3, MPI_INT, 0, 100, inter, MPI_STATUS_IGNORE);
+      MPI_Recv(&dt_sem, 1, MPI_DOUBLE, 0, 101, inter, MPI_STATUS_IGNORE);
+    }
+    MPI_Bcast(hdr, 3, MPI_INT, 0, g_comm);
+    MPI_Bcast(&dt_sem, 1, MPI_DOUBLE, 0, g_comm);
+    if ((PetscInt) hdr[0] != L)
+      die("SEM3D L (" + std::to_string(hdr[0]) + ") != CArl L (" + std::to_string(L) + ")");
+    if (hdr[2] != m)
+      die("SEM3D m (" + std::to_string(hdr[2]) + ") != CArl m (" + std::to_string(m) + ")");
+    if (std::abs(dt_sem - dt_B) > 1e-12 * dt_B)
+      die("SEM3D dt (" + std::to_string(dt_sem) + ") != CArl dt_B (" + std::to_string(dt_B) + ")");
+    const PetscInt ncols = 3 * (PetscInt) hdr[1];
+    PetscInt cb_r, cb_c;
+    MatGetSize(CB, &cb_r, &cb_c);
+    if (cb_r != L || cb_c != ncols)
+      die("CB_band shape (" + std::to_string(cb_r) + " x " + std::to_string(cb_c) +
+          ") != (" + std::to_string(L) + " x " + std::to_string(ncols) + ")");
+    std::vector<double> dinv_buf((size_t) ncols);
+    if (g_rank == 0)
+      MPI_Recv(dinv_buf.data(), (int) ncols, MPI_DOUBLE, 0, 102, inter, MPI_STATUS_IGNORE);
+    MPI_Bcast(dinv_buf.data(), (int) ncols, MPI_DOUBLE, 0, g_comm);
+    Vec dinv;
+    MatCreateVecs(CB, &dinv, NULL);
+    PetscInt c0, c1;
+    VecGetOwnershipRange(dinv, &c0, &c1);
+    PetscScalar* a;
+    VecGetArray(dinv, &a);
+    for (PetscInt i = c0; i < c1; ++i) a[i - c0] = dinv_buf[(size_t) i];
+    VecRestoreArray(dinv, &a);
+    *dinvB_out = dinv;
+    if (g_rank == 0)
+      std::cout << "  [MPMD] SEM3D handshake OK: L = " << L << ", band_nodes = " << hdr[1]
+                << ", m = " << m << ", dt = " << dt_sem << std::endl;
+  }
+
+  void gather_to_buf(Vec x)
+  {
+    VecScatterBegin(scat0, x, vseq, INSERT_VALUES, SCATTER_FORWARD);
+    VecScatterEnd(scat0, x, vseq, INSERT_VALUES, SCATTER_FORWARD);
+    if (g_rank == 0)
+    {
+      const PetscScalar* a;
+      VecGetArrayRead(vseq, &a);
+      for (PetscInt i = 0; i < L; ++i) buf[(size_t) i] = PetscRealPart(a[i]);
+      VecRestoreArrayRead(vseq, &a);
+    }
+  }
+
+  void scatter_from_buf(Vec y)
+  {
+    if (g_rank == 0)
+    {
+      PetscScalar* a;
+      VecGetArray(vseq, &a);
+      for (PetscInt i = 0; i < L; ++i) a[i] = buf[(size_t) i];
+      VecRestoreArray(vseq, &a);
+    }
+    VecScatterBegin(scat0, vseq, y, INSERT_VALUES, SCATTER_REVERSE);
+    VecScatterEnd(scat0, vseq, y, INSERT_VALUES, SCATTER_REVERSE);
+  }
+
+  void free_step(int n, Vec y_free)
+  {
+    if (g_rank == 0)
+    {
+      int32_t cmd = 1, step_n = (int32_t) n;
+      MPI_Send(&cmd, 1, MPI_INT, 0, 200, inter);
+      MPI_Send(&step_n, 1, MPI_INT, 0, 201, inter);
+      MPI_Recv(buf.data(), (int) L, MPI_DOUBLE, 0, 202, inter, MPI_STATUS_IGNORE);
+    }
+    scatter_from_buf(y_free);
+  }
+
+  void apply(Vec p, Vec y)
+  {
+    gather_to_buf(p);
+    if (g_rank == 0)
+    {
+      int32_t cmd = 2;
+      MPI_Send(&cmd, 1, MPI_INT, 0, 200, inter);
+      MPI_Send(buf.data(), (int) L, MPI_DOUBLE, 0, 203, inter);
+      MPI_Recv(buf.data(), (int) L, MPI_DOUBLE, 0, 204, inter, MPI_STATUS_IGNORE);
+    }
+    scatter_from_buf(y);
+  }
+
+  void correct(Vec lam, Vec y_corr, double stats[6])
+  {
+    gather_to_buf(lam);
+    if (g_rank == 0)
+    {
+      int32_t cmd = 3;
+      MPI_Send(&cmd, 1, MPI_INT, 0, 200, inter);
+      MPI_Send(buf.data(), (int) L, MPI_DOUBLE, 0, 205, inter);
+      MPI_Recv(buf.data(), (int) L, MPI_DOUBLE, 0, 206, inter, MPI_STATUS_IGNORE);
+      MPI_Recv(stats, 6, MPI_DOUBLE, 0, 207, inter, MPI_STATUS_IGNORE);
+    }
+    scatter_from_buf(y_corr);
+  }
+
+  void stop()
+  {
+    if (g_rank == 0)
+    {
+      int32_t cmd = 0;
+      MPI_Send(&cmd, 1, MPI_INT, 0, 200, inter);
+    }
+  }
+
+  void destroy()
+  {
+    if (scat0) VecScatterDestroy(&scat0);
+    if (vseq) VecDestroy(&vseq);
   }
 };
 
@@ -252,7 +395,8 @@ struct HCtx
   KSP kspA;          // Mtilde_A, factorised once
   Vec tA, sA;        // nA work
   double sclA;       // gamma_A dT
-  BLocal* B;         // halo B
+  BLocal* B = NULL;  // halo B (libMesh mode)
+  Sem3DB* semB = NULL; // MPMD SEM3D (sem3d mode)
   Vec yB;            // L work
   long n_apply = 0;
 };
@@ -266,10 +410,15 @@ PetscErrorCode H_mult(Mat H, Vec p, Vec y)
   KSPSolve(c->kspA, c->tA, c->sA);
   MatMult(c->CA, c->sA, y);
   VecScale(y, c->sclA);
-  // B: C_B R_B C_B^T p   (m explicit steps on the halo)
-  MatMultTranspose(c->B->C, p, c->B->f);
-  c->B->ramp_from_rest(c->B->f);
-  MatMult(c->B->C, c->B->v, c->yB);
+  // B: C_B R_B C_B^T p   (m explicit steps on the halo, libMesh or SEM3D)
+  if (c->semB)
+    c->semB->apply(p, c->yB);
+  else
+  {
+    MatMultTranspose(c->B->C, p, c->B->f);
+    c->B->ramp_from_rest(c->B->f);
+    MatMult(c->B->C, c->B->v, c->yB);
+  }
   VecAXPY(y, 1.0, c->yB);
   c->n_apply++;
   return 0;
@@ -321,9 +470,9 @@ double rel(Vec x, Vec ref)
 } // namespace
 
 // =========================================================================
-int main(int argc, char** argv)
+int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm inter_comm)
 {
-  libMesh::LibMeshInit init(argc, argv);
+  libMesh::LibMeshInit init(argc, argv, carl_comm);
   libMesh::Parallel::Communicator& WorldComm = init.comm();
   g_comm = WorldComm.get();
   g_rank = WorldComm.rank();
@@ -356,7 +505,8 @@ int main(int argc, char** argv)
   PetscReal rtol = 1e-11, recycle_tol = 1e-10;
   PetscBool use_halo = PETSC_TRUE, check_halo = PETSC_TRUE;
   char pcmode[32] = "sparse", pcA[32] = "diag", dense_path[PETSC_MAX_PATH_LEN] = "";
-  PetscBool has_dense = PETSC_FALSE;
+  char cb_band_path[PETSC_MAX_PATH_LEN] = "";
+  PetscBool has_dense = PETSC_FALSE, has_cb_band = PETSC_FALSE;
   PetscOptionsGetInt(NULL, NULL, "-ph_steps", &nsteps, NULL);
   PetscOptionsGetInt(NULL, NULL, "-ph_recycle", &recycle_max, NULL);
   PetscOptionsGetReal(NULL, NULL, "-ph_rtol", &rtol, NULL);
@@ -366,10 +516,12 @@ int main(int argc, char** argv)
   PetscOptionsGetString(NULL, NULL, "-ph_pc", pcmode, sizeof(pcmode), NULL);
   PetscOptionsGetString(NULL, NULL, "-ph_pc_A", pcA, sizeof(pcA), NULL);
   PetscOptionsGetString(NULL, NULL, "-ph_check_dense", dense_path, sizeof(dense_path), &has_dense);
+  PetscOptionsGetString(NULL, NULL, "-ph_cb_band", cb_band_path, sizeof(cb_band_path), &has_cb_band);
 
   if (g_rank == 0)
   {
-    std::cout << "\n[PH-mf] Time-PH, matrix-free interface CG, one process group\n"
+    std::cout << "\n[PH-mf] Time-PH, matrix-free interface CG, "
+              << (use_sem3d ? "MPMD SEM3D (model B)" : "one process group") << "\n"
               << "  m = " << m << ", dT_A = " << nmA.deltat << " (beta " << nmA.beta
               << ", gamma " << nmA.gamma << "), dt_B = " << nmB.deltat << " (beta "
               << nmB.beta << ", gamma " << nmB.gamma << "), steps = " << nsteps << "\n"
@@ -385,23 +537,32 @@ int main(int argc, char** argv)
 
   // ------------------------------------------------------------ matrices
   Mat MtA = load_mat(ip.matrix_A.mass_tilde), KA = load_mat(ip.matrix_A.stiffness);
-  Mat MtB = load_mat(ip.matrix_B.mass_tilde), KB = load_mat(ip.matrix_B.stiffness);
-  Mat CA = load_mat(ip.matrix_A.coupling), CB = load_mat(ip.matrix_B.coupling);
-  Mat DA = NULL, DB = NULL;
+  Mat CA = load_mat(ip.matrix_A.coupling);
+  Mat CB = load_mat(has_cb_band ? std::string(cb_band_path) : ip.matrix_B.coupling);
+  Mat MtB = NULL, KB = NULL, DA = NULL, DB = NULL;
   auto nonzero = [](Mat M) { PetscReal n; MatNorm(M, NORM_FROBENIUS, &n); return n > 0; };
   if (!ip.matrix_A.damping.empty() && exists(ip.matrix_A.damping))
   { DA = load_mat(ip.matrix_A.damping); if (!nonzero(DA)) MatDestroy(&DA); }
-  if (!ip.matrix_B.damping.empty() && exists(ip.matrix_B.damping))
-  { DB = load_mat(ip.matrix_B.damping); if (!nonzero(DB)) MatDestroy(&DB); }
+  if (!use_sem3d)
+  {
+    MtB = load_mat(ip.matrix_B.mass_tilde);
+    KB = load_mat(ip.matrix_B.stiffness);
+    if (!ip.matrix_B.damping.empty() && exists(ip.matrix_B.damping))
+    { DB = load_mat(ip.matrix_B.damping); if (!nonzero(DB)) MatDestroy(&DB); }
+  }
 
   PetscInt L, nA, nB;
   MatGetSize(CA, &L, &nA);
   MatGetSize(CB, NULL, &nB);
 
-  Vec modalA = load_vec(fp.modal_A), modalB = load_vec(fp.modal_B);
+  Vec modalA = load_vec(fp.modal_A), modalB = NULL;
   Series serA, serB;
   serA.read(fp.time_series_A);
-  serB.read(fp.time_series_B);
+  if (!use_sem3d)
+  {
+    modalB = load_vec(fp.modal_B);
+    serB.read(fp.time_series_B);
+  }
 
   // ------------------------------------------- A: factorise Mtilde_A once
   KSP kspA;
@@ -418,104 +579,117 @@ int main(int argc, char** argv)
   KSPSetFromOptions(kspA);
   KSPSetUp(kspA);
 
-  // ------------------------------------------- B: explicit, diagonal Mtilde
-  Vec dB, dinvB;
+  // ------------------------------------------- B: libMesh or MPMD SEM3D
+  Vec dB = NULL, dinvB = NULL;
   bool B_implicit = false;
   KSP kspB = NULL;
-  MatCreateVecs(MtB, &dB, NULL);
-  MatGetDiagonal(MtB, dB);
-  {
-    Vec x, y, z;
-    VecDuplicate(dB, &x); VecDuplicate(dB, &y); VecDuplicate(dB, &z);
-    PetscRandom rnd;
-    PetscRandomCreate(g_comm, &rnd);
-    PetscRandomSetFromOptions(rnd);
-    VecSetRandom(x, rnd);
-    PetscRandomDestroy(&rnd);
-    MatMult(MtB, x, y);
-    VecPointwiseMult(z, dB, x);
-    const double off = rel(z, y);
-    if (g_rank == 0) std::cout << "  check Mtilde_B diagonal: ||Mx - diag(M) x|| / ||Mx|| = " << off << std::endl;
-    B_implicit = off > 1e-13;
-    if (B_implicit && g_rank == 0)
-      std::cout << "  Mtilde_B is NOT diagonal -> implicit B: Mtilde_B factorised once "
-                   "(prefix b_), no halo (an implicit step has a global domain of dependence)"
-                << std::endl;
-    if (B_implicit && nmB.beta == 0.0)
-      die("Mtilde_B is not diagonal but beta_B = 0: an explicit B needs a lumped mass (LumpedMass)");
-    VecDestroy(&x); VecDestroy(&y); VecDestroy(&z);
-  }
-  VecDuplicate(dB, &dinvB);
-  VecCopy(dB, dinvB);
-  VecReciprocal(dinvB);
-  if (B_implicit)
-  {
-    KSPCreate(g_comm, &kspB);
-    KSPSetOptionsPrefix(kspB, "b_");
-    KSPSetOperators(kspB, MtB, MtB);
-    KSPSetType(kspB, KSPPREONLY);
-    PC pc;
-    KSPGetPC(kspB, &pc);
-    PCSetType(pc, PCCHOLESKY);
-    PCFactorSetMatSolverType(pc, MATSOLVERMUMPS);
-    KSPSetFromOptions(kspB);
-    KSPSetUp(kspB);
-    use_halo = PETSC_FALSE;
-  }
-
-  // -------------------------------------- m-hop halo of the band in B
-  PetscInt r0, r1;
-  MatGetOwnershipRange(KB, &r0, &r1);
-  IS is_all, is_halo;
-  ISCreateStride(g_comm, r1 - r0, r0, 1, &is_all);
-  if (use_halo)
-  {
-    Mat aC = abs_copy(CB), aK = abs_copy(KB), aD = DB ? abs_copy(DB) : NULL;
-    Vec ones, s, t;
-    MatCreateVecs(CB, &s, &ones);   // s: nB (columns), ones: L
-    VecSet(ones, 1.0);
-    MatMultTranspose(aC, ones, s);
-    binarize(s);
-    VecDuplicate(s, &t);
-    PetscReal n0;
-    VecSum(s, &n0);
-    for (int k = 0; k < m; ++k)
-    {
-      MatMult(aK, s, t);
-      if (aD) MatMultAdd(aD, s, t, t);
-      VecAXPY(s, 1.0, t);
-      binarize(s);
-    }
-    PetscReal nh;
-    VecSum(s, &nh);
-    const PetscScalar* a;
-    PetscInt nl, lo;
-    VecGetLocalSize(s, &nl);
-    VecGetOwnershipRange(s, &lo, NULL);
-    VecGetArrayRead(s, &a);
-    std::vector<PetscInt> idx;
-    for (PetscInt i = 0; i < nl; ++i) if (PetscRealPart(a[i]) > 0) idx.push_back(lo + i);
-    VecRestoreArrayRead(s, &a);
-    ISCreateGeneral(g_comm, (PetscInt) idx.size(), idx.data(), PETSC_COPY_VALUES, &is_halo);
-    if (g_rank == 0)
-      std::cout << "  B halo: " << (long) n0 << " band dofs -> " << (long) nh << " dofs after "
-                << m << " hops of |K_B|" << (aD ? "+|D_B|" : "") << "  (" << nB
-                << " in B, " << 100.0 * nh / nB << " %)" << std::endl;
-    MatDestroy(&aC); MatDestroy(&aK); if (aD) MatDestroy(&aD);
-    VecDestroy(&ones); VecDestroy(&s); VecDestroy(&t);
-  }
-  else
-    ISDuplicate(is_all, &is_halo);
-
+  IS is_all = NULL, is_halo = NULL;
   BLocal Bh;
-  Bh.setup(KB, DB, CB, dinvB, is_halo, nmB, m);
-  Bh.ksp = kspB;                       // NULL for an explicit B
-
-  // ------------------------------------------------------- H shell
+  Sem3DB semB;
   HCtx hc;
-  hc.CA = CA; hc.kspA = kspA; hc.sclA = nmA.gamma * nmA.deltat; hc.B = &Bh;
+  hc.CA = CA; hc.kspA = kspA; hc.sclA = nmA.gamma * nmA.deltat;
   MatCreateVecs(CA, &hc.tA, &hc.yB);
   VecDuplicate(hc.tA, &hc.sA);
+
+  if (use_sem3d)
+  {
+    semB.setup(inter_comm, hc.yB);
+    semB.handshake(CB, &dinvB, nmB.deltat, m);
+    hc.semB = &semB;
+    check_halo = PETSC_FALSE;
+  }
+  else
+  {
+    MatCreateVecs(MtB, &dB, NULL);
+    MatGetDiagonal(MtB, dB);
+    {
+      Vec x, y, z;
+      VecDuplicate(dB, &x); VecDuplicate(dB, &y); VecDuplicate(dB, &z);
+      PetscRandom rnd;
+      PetscRandomCreate(g_comm, &rnd);
+      PetscRandomSetFromOptions(rnd);
+      VecSetRandom(x, rnd);
+      PetscRandomDestroy(&rnd);
+      MatMult(MtB, x, y);
+      VecPointwiseMult(z, dB, x);
+      const double off = rel(z, y);
+      if (g_rank == 0) std::cout << "  check Mtilde_B diagonal: ||Mx - diag(M) x|| / ||Mx|| = " << off << std::endl;
+      B_implicit = off > 1e-13;
+      if (B_implicit && g_rank == 0)
+        std::cout << "  Mtilde_B is NOT diagonal -> implicit B: Mtilde_B factorised once "
+                     "(prefix b_), no halo (an implicit step has a global domain of dependence)"
+                  << std::endl;
+      if (B_implicit && nmB.beta == 0.0)
+        die("Mtilde_B is not diagonal but beta_B = 0: an explicit B needs a lumped mass (LumpedMass)");
+      VecDestroy(&x); VecDestroy(&y); VecDestroy(&z);
+    }
+    VecDuplicate(dB, &dinvB);
+    VecCopy(dB, dinvB);
+    VecReciprocal(dinvB);
+    if (B_implicit)
+    {
+      KSPCreate(g_comm, &kspB);
+      KSPSetOptionsPrefix(kspB, "b_");
+      KSPSetOperators(kspB, MtB, MtB);
+      KSPSetType(kspB, KSPPREONLY);
+      PC pc;
+      KSPGetPC(kspB, &pc);
+      PCSetType(pc, PCCHOLESKY);
+      PCFactorSetMatSolverType(pc, MATSOLVERMUMPS);
+      KSPSetFromOptions(kspB);
+      KSPSetUp(kspB);
+      use_halo = PETSC_FALSE;
+    }
+
+    // -------------------------------------- m-hop halo of the band in B
+    PetscInt r0, r1;
+    MatGetOwnershipRange(KB, &r0, &r1);
+    ISCreateStride(g_comm, r1 - r0, r0, 1, &is_all);
+    if (use_halo)
+    {
+      Mat aC = abs_copy(CB), aK = abs_copy(KB), aD = DB ? abs_copy(DB) : NULL;
+      Vec ones, s, t;
+      MatCreateVecs(CB, &s, &ones);   // s: nB (columns), ones: L
+      VecSet(ones, 1.0);
+      MatMultTranspose(aC, ones, s);
+      binarize(s);
+      VecDuplicate(s, &t);
+      PetscReal n0;
+      VecSum(s, &n0);
+      for (int k = 0; k < m; ++k)
+      {
+        MatMult(aK, s, t);
+        if (aD) MatMultAdd(aD, s, t, t);
+        VecAXPY(s, 1.0, t);
+        binarize(s);
+      }
+      PetscReal nh;
+      VecSum(s, &nh);
+      const PetscScalar* a;
+      PetscInt nl, lo;
+      VecGetLocalSize(s, &nl);
+      VecGetOwnershipRange(s, &lo, NULL);
+      VecGetArrayRead(s, &a);
+      std::vector<PetscInt> idx;
+      for (PetscInt i = 0; i < nl; ++i) if (PetscRealPart(a[i]) > 0) idx.push_back(lo + i);
+      VecRestoreArrayRead(s, &a);
+      ISCreateGeneral(g_comm, (PetscInt) idx.size(), idx.data(), PETSC_COPY_VALUES, &is_halo);
+      if (g_rank == 0)
+        std::cout << "  B halo: " << (long) n0 << " band dofs -> " << (long) nh << " dofs after "
+                  << m << " hops of |K_B|" << (aD ? "+|D_B|" : "") << "  (" << nB
+                  << " in B, " << 100.0 * nh / nB << " %)" << std::endl;
+      MatDestroy(&aC); MatDestroy(&aK); if (aD) MatDestroy(&aD);
+      VecDestroy(&ones); VecDestroy(&s); VecDestroy(&t);
+    }
+    else
+      ISDuplicate(is_all, &is_halo);
+
+    Bh.setup(KB, DB, CB, dinvB, is_halo, nmB, m);
+    Bh.ksp = kspB;                       // NULL for an explicit B
+    hc.B = &Bh;
+  }
+
+  // ------------------------------------------------------- H shell
   Mat H;
   {
     PetscInt lm;
@@ -671,10 +845,14 @@ int main(int argc, char** argv)
   Vec uA, vA, aA, uAp, vAp, rA, tA2, wA;
   MatCreateVecs(MtA, &uA, NULL);
   for (Vec* w : {&vA, &aA, &uAp, &vAp, &rA, &tA2, &wA}) VecDuplicate(uA, w);
-  Vec uB, vB, aB, upB, vpB, rB, tB, lamB, fB;
-  MatCreateVecs(MtB, &uB, NULL);
-  for (Vec* w : {&vB, &aB, &upB, &vpB, &rB, &tB, &lamB, &fB}) VecDuplicate(uB, w);
-  for (Vec w : {uA, vA, aA, uB, vB, aB}) VecZeroEntries(w);
+  for (Vec w : {uA, vA, aA}) VecZeroEntries(w);
+  Vec uB = NULL, vB = NULL, aB = NULL, upB = NULL, vpB = NULL, rB = NULL, tB = NULL, lamB = NULL, fB = NULL;
+  if (!use_sem3d)
+  {
+    MatCreateVecs(MtB, &uB, NULL);
+    for (Vec* w : {&vB, &aB, &upB, &vpB, &rB, &tB, &lamB, &fB}) VecDuplicate(uB, w);
+    for (Vec w : {uB, vB, aB}) VecZeroEntries(w);
+  }
 
   Vec lam, lam0, lamm1, b, b0, bm1, x0, Hx0, gapv, cav, d, Hd;
   VecDuplicate(hc.yB, &lam);
@@ -683,20 +861,30 @@ int main(int argc, char** argv)
   int n_hist = 0;
   std::deque<Vec> W, HW;
 
-  std::ofstream fgap, fcg;
+  std::ofstream fgap, fcg, fsem;
   if (g_rank == 0)
   {
     fgap.open(outdir + "/ph_gap.dat");
     fgap.precision(10);
     fcg.open(outdir + "/ph_cg.dat");
     fcg << "# step its guess_resid(rel) final_resid(rel) H_products recycle_dim wall_s" << std::endl;
+    if (use_sem3d)
+    {
+      fsem.open(outdir + "/sem3d_B_stats.dat");
+      fsem.precision(15);
+      fsem << "# step t E_B_kin E_B_pot E_B bandB_vx max_uB max_vB" << std::endl;
+      fsem << "0 0 0 0 0 0 0 0" << std::endl;
+    }
   }
   auto out = [&](int idx) {
     const std::string R = outdir + "/results/";
     write_vec(uA, R + "disp_A_" + std::to_string(idx) + ".petscvec");
     write_vec(vA, R + "speed_A_" + std::to_string(idx) + ".petscvec");
-    write_vec(uB, R + "disp_B_" + std::to_string(idx) + ".petscvec");
-    write_vec(vB, R + "speed_B_" + std::to_string(idx) + ".petscvec");
+    if (!use_sem3d)
+    {
+      write_vec(uB, R + "disp_B_" + std::to_string(idx) + ".petscvec");
+      write_vec(vB, R + "speed_B_" + std::to_string(idx) + ".petscvec");
+    }
   };
   out(0);
 
@@ -733,18 +921,23 @@ int main(int argc, char** argv)
     VecWAXPY(vA, nmA.gamma * nmA.deltat, aA, vAp);
 
     // ---------------- FREE B: m explicit steps, load + (1 - j/m) C_B^T Lambda^0
-    MatMultTranspose(CB, lam0, lamB);
-    for (int j = 1; j <= m; ++j)
+    if (use_sem3d)
+      semB.free_step(n, gapv);
+    else
     {
-      VecCopy(modalB, fB);
-      VecScale(fB, serB.at(t0 + j * nmB.deltat));
-      VecAXPY(fB, 1.0 - (double) j / m, lamB);
-      newmark_B_full(fB);
+      MatMultTranspose(CB, lam0, lamB);
+      for (int j = 1; j <= m; ++j)
+      {
+        VecCopy(modalB, fB);
+        VecScale(fB, serB.at(t0 + j * nmB.deltat));
+        VecAXPY(fB, 1.0 - (double) j / m, lamB);
+        newmark_B_full(fB);
+      }
+      MatMult(CB, vB, gapv);
     }
 
     // ---------------- interface problem  H Lambda = b = C_A v_A - C_B v_B
     MatMult(CA, vA, b);
-    MatMult(CB, vB, gapv);
     VecAXPY(b, -1.0, gapv);
     PetscReal nb;
     VecNorm(b, NORM_2, &nb);
@@ -829,18 +1022,24 @@ int main(int argc, char** argv)
     VecAXPY(aA, -1.0, wA);
 
     // ---------------- CORRECT B:  U_B = V_B + W_B, m ramped steps on the halo
-    MatMultTranspose(Bh.C, lam, Bh.f);
-    Bh.ramp_from_rest(Bh.f);
+    double sem_stats[6] = {0, 0, 0, 0, 0, 0};
+    if (use_sem3d)
+      semB.correct(lam, gapv, sem_stats);
+    else
     {
-      Vec sub;
-      VecGetSubVector(uB, is_halo, &sub); VecAXPY(sub, 1.0, Bh.u); VecRestoreSubVector(uB, is_halo, &sub);
-      VecGetSubVector(vB, is_halo, &sub); VecAXPY(sub, 1.0, Bh.v); VecRestoreSubVector(vB, is_halo, &sub);
-      VecGetSubVector(aB, is_halo, &sub); VecAXPY(sub, 1.0, Bh.a); VecRestoreSubVector(aB, is_halo, &sub);
+      MatMultTranspose(Bh.C, lam, Bh.f);
+      Bh.ramp_from_rest(Bh.f);
+      {
+        Vec sub;
+        VecGetSubVector(uB, is_halo, &sub); VecAXPY(sub, 1.0, Bh.u); VecRestoreSubVector(uB, is_halo, &sub);
+        VecGetSubVector(vB, is_halo, &sub); VecAXPY(sub, 1.0, Bh.v); VecRestoreSubVector(vB, is_halo, &sub);
+        VecGetSubVector(aB, is_halo, &sub); VecAXPY(sub, 1.0, Bh.a); VecRestoreSubVector(aB, is_halo, &sub);
+      }
+      MatMult(CB, vB, gapv);
     }
 
     // ---------------- corrected gap, history
     MatMult(CA, vA, cav);
-    MatMult(CB, vB, gapv);
     VecAYPX(gapv, -1.0, cav);
     PetscReal ng, nc;
     VecNorm(gapv, NORM_2, &ng);
@@ -858,6 +1057,10 @@ int main(int argc, char** argv)
       fcg << n + 1 << " " << its << " " << (nb > 0 ? nr0 / nb : 0.0) << " "
           << (nb > 0 ? nrf / nb : 0.0) << " " << hc.n_apply << " " << W.size() << " "
           << te - ts << std::endl;
+      if (use_sem3d)
+        fsem << n + 1 << " " << (n + 1) * nmA.deltat << " "
+             << sem_stats[0] << " " << sem_stats[1] << " " << sem_stats[5] << " "
+             << sem_stats[2] << " " << sem_stats[3] << " " << sem_stats[4] << std::endl;
       std::printf("  step %3d  t = %.4f  CG its %3d  guess %.2e -> %.2e   gap/|C_A v_A| %.2e   %.2f s\n",
                   n + 1, (n + 1) * nmA.deltat, (int) its, nb > 0 ? nr0 / nb : 0.0,
                   nb > 0 ? nrf / nb : 0.0, nc > 0 ? ng / nc : 0.0, te - ts);
@@ -871,14 +1074,17 @@ int main(int argc, char** argv)
               << " s (setup " << t_loop0 - t_start << " s), " << total_its
               << " CG iterations, " << hc.n_apply << " H products" << std::endl;
 
+  if (use_sem3d) semB.stop();
+
   // ------------------------------------------------------- clean up
   for (Vec& w : W) VecDestroy(&w);
   for (Vec& w : HW) VecDestroy(&w);
   for (Vec* w : {&uA, &vA, &aA, &uAp, &vAp, &rA, &tA2, &wA, &uB, &vB, &aB, &upB, &vpB, &rB, &tB, &lamB, &fB,
                  &lam, &lam0, &lamm1, &b, &b0, &bm1, &x0, &Hx0, &gapv, &cav, &d, &Hd,
                  &hc.tA, &hc.sA, &hc.yB, &dB, &dinvB, &modalA, &modalB})
-    VecDestroy(w);
-  Bh.destroy();
+    if (*w) VecDestroy(w);
+  if (use_sem3d) semB.destroy();
+  else           Bh.destroy();
   KSPDestroy(&kspH);
   KSPDestroy(&kspA);
   if (kspB) KSPDestroy(&kspB);
@@ -886,10 +1092,41 @@ int main(int argc, char** argv)
   if (pctx.P) MatDestroy(&pctx.P);
   if (pctx.dinv) VecDestroy(&pctx.dinv);
   MatDestroy(&H);
-  for (Mat* M : {&MtA, &KA, &MtB, &KB, &CA, &CB}) MatDestroy(M);
+  for (Mat* M : {&MtA, &KA, &MtB, &KB, &CA, &CB}) if (*M) MatDestroy(M);
   if (DA) MatDestroy(&DA);
   if (DB) MatDestroy(&DB);
-  ISDestroy(&is_all);
-  ISDestroy(&is_halo);
+  if (is_all) ISDestroy(&is_all);
+  if (is_halo) ISDestroy(&is_halo);
   return 0;
+}
+
+int main(int argc, char** argv)
+{
+  bool use_sem3d = false;
+  for (int i = 1; i + 1 < argc; ++i)
+    if (std::string(argv[i]) == "-ph_B" && std::string(argv[i + 1]) == "sem3d")
+      use_sem3d = true;
+
+  if (!use_sem3d)
+    return run_ph(argc, argv, MPI_COMM_WORLD, false, MPI_COMM_NULL);
+
+  MPI_Init(&argc, &argv);
+  int wrank = 0, wsize = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &wrank);
+  MPI_Comm_size(MPI_COMM_WORLD, &wsize);
+
+  MPI_Comm carl_comm = MPI_COMM_NULL, inter_comm = MPI_COMM_NULL;
+  MPI_Comm_split(MPI_COMM_WORLD, 0, wrank, &carl_comm);
+  int carl_leader = wsize, sem_leader = wsize;
+  MPI_Allreduce(&wrank, &carl_leader, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  MPI_Allreduce(&wsize, &sem_leader,  1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  MPI_Intercomm_create(carl_comm, 0, MPI_COMM_WORLD, sem_leader, 777, &inter_comm);
+
+  int rc = run_ph(argc, argv, carl_comm, true, inter_comm);
+
+  MPI_Barrier(carl_comm);
+  MPI_Comm_free(&inter_comm);
+  MPI_Comm_free(&carl_comm);
+  MPI_Finalize();
+  return rc;
 }
