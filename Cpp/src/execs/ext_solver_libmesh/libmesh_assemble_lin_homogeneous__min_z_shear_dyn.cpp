@@ -95,6 +95,11 @@ int main(int argc, char** argv) {
   Mesh system_mesh(WorldComm, dim);
   system_mesh.read(input_params.mesh_file);
   system_mesh.prepare_for_use();
+  if (input_params.element_order == 2)   // CArl-SSI: HEX8 -> HEX27, LAGRANGE SECOND
+  {
+    system_mesh.all_second_order(true);
+    libMesh::out << "[CArl-SSI] second-order elements (HEX27, LAGRANGE SECOND)" << std::endl;
+  }
 
   Mesh mesh_weight(WorldComm, dim);
   mesh_weight.allow_renumbering(false);
@@ -112,7 +117,7 @@ int main(int argc, char** argv) {
   // Add linear elasticity and physical parameters systems
   // Create NewmarkSystem "Elasticity"
   NewmarkSystem& elasticity_system = add_dynamic_elasticity(equation_systems,
-    "Dynamic Elasticity");
+    "Dynamic Elasticity", input_params.element_order == 2 ? libMesh::SECOND : libMesh::FIRST, libMesh::LAGRANGE);
   //LinearImplicitSystem elasticity_system = add_dynamic_elasticity(equation_systems,
     
 

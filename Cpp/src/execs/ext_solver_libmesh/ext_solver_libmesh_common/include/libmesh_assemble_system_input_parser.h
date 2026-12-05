@@ -25,6 +25,7 @@ struct libmesh_assemble_input_params {
   bool dynamic_analysis; // dynamic analysis
   bool lumped_mass;      ///< CArl-SSI: row-sum lump the element mass (key "LumpedMass"). With beta = 0 and no damping Mtilde is then diagonal, as in SEM3D.
   bool quadrature_gll;   ///< CArl-SSI: key "Quadrature GaussLobatto" (default Gauss).
+  int element_order;     ///< CArl-SSI: key "ElementOrder" 1 (HEX8, default) or 2 (HEX27 via all_second_order).
 //};
 //
 //struct dynamic_params 

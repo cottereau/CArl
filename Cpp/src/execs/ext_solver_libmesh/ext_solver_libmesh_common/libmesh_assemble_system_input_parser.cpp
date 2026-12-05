@@ -81,6 +81,13 @@ void get_input_params(GetPot& field_parser,libmesh_assemble_input_params& input_
 
   // CArl-SSI: opt-in lumped mass, off unless the key is present
   input_params.lumped_mass = field_parser.search(1, "LumpedMass");
+  input_params.element_order = 1;
+  if (field_parser.search(1, "ElementOrder"))
+  {
+    input_params.element_order = field_parser.next(1);
+    if (input_params.element_order != 1 && input_params.element_order != 2)
+      homemade_error_msg("ElementOrder must be 1 or 2 (libMesh LAGRANGE on HEX8 / HEX27)");
+  }
   input_params.quadrature_gll = false;
   if (field_parser.search(1, "Quadrature"))
   {
