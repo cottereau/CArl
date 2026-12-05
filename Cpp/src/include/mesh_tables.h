@@ -190,6 +190,19 @@ void set_global_mediator_system_intersection_lists(
 		std::unordered_multimap<int,int>& inter_mediator_A,
 		std::unordered_multimap<int,int>& inter_mediator_B);
 
+/// CArl-SSI: same as set_global_mediator_system_intersection_lists, for a
+/// mediator built on the restricted B mesh.  inter_mediator_B is then the
+/// identity R_B -> B, and inter_mediator_A pairs each mediator element with the
+/// A elements it intersects (from the global intersection table, "idxA idxB").
+void set_global_mediator_system_intersection_lists_mediator_B(
+		const libMesh::Parallel::Communicator& WorldComm,
+		const std::string& intersection_global_table_Filename,
+		const std::unordered_map<int,int>& equivalence_table_B_to_mediator,
+		const std::unordered_map<int,int>& equivalence_table_mediator_to_B,
+
+		std::unordered_multimap<int,int>& inter_mediator_A,
+		std::unordered_multimap<int,int>& inter_mediator_B);
+
 void repartition_system_meshes(
 		const libMesh::Parallel::Communicator& WorldComm,
 		libMesh::Mesh& mesh_input,

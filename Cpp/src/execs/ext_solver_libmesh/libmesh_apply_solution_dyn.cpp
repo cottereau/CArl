@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
   equation_systems.init();
 
   // Homogeneous physical properties
-  set_homogeneous_physical_properties(equation_systems, input_params.physical_params_file);
+  set_physical_properties(equation_systems, input_params.physical_params_file);
 
   // Read the solution vector
   for(int i=input_params.step_loop_times;i<=input_params.total_loop_times;i=i+input_params.step_loop_times){

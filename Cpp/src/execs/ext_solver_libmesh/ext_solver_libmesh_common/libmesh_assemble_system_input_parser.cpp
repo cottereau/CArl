@@ -79,6 +79,9 @@ void get_input_params(GetPot& field_parser,libmesh_assemble_input_params& input_
     input_params.bCalculateRBVectors = false;
   }
 
+  // CArl-SSI: opt-in lumped mass, off unless the key is present
+  input_params.lumped_mass = field_parser.search(1, "LumpedMass");
+
   if (field_parser.search(1,"Dynamic")) {
     input_params.dynamic_analysis = true;
   } else {

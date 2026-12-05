@@ -1,4 +1,6 @@
 #include "assemble_functions_elasticity_3D.h"
+#include <map>
+#include <sstream>
 
 void set_homogeneous_physical_properties(libMesh::EquationSystems& es, std::string& physicalParamsFile)
 {
@@ -82,125 +84,116 @@ void set_homogeneous_physical_properties(libMesh::EquationSystems& es, std::stri
 
 void set_heterogeneous_physical_properties(libMesh::EquationSystems& es, std::string& physicalParamsFile)
 {
+  // CArl-SSI rewrite.  File format:
+  //
+  //     N
+  //     E_1  mu_1  rho_1  subdomain_id_1
+  //     ...
+  //     E_N  mu_N  rho_N  subdomain_id_N
+  //
+  // Each element takes the constants of the line whose subdomain_id equals its
+  // own (the Gmsh physical tag).  The original version indexed the arrays with
+  // subdomain_id()-1, ignoring the id column (ids 100, 101 read past the end),
+  // and wrote physical_consts[2] into a 2-element array.  An element whose
+  // subdomain is not listed is now a hard error instead of garbage.
   const libMesh::Parallel::Communicator& SysComm = es.comm();
-  int rank = SysComm.rank();
-  int nodes = SysComm.size();
-
-  // Read the random data info
-  std::vector<double> inputE;
-  std::vector<double> inputMu;
-  std::vector<double> inputRho; 
-  std::vector<int>  inputIdx;
+  const int rank = SysComm.rank();
 
   int NbOfSubdomains = -1;
-
-  double meanE = 0;
-  double meanMu = 0;
-  double meanRho = 0;
+  std::vector<double> inputE, inputMu, inputRho;
+  std::vector<int> inputIdx;
 
   if(rank == 0)
   {
     std::ifstream physicalParamsIFS(physicalParamsFile);
+    if(!physicalParamsIFS)
+      libmesh_error_msg("Cannot open physical parameters file " << physicalParamsFile);
     physicalParamsIFS >> NbOfSubdomains;
-    inputE.resize(NbOfSubdomains);
-    inputMu.resize(NbOfSubdomains);
-    inputRho.resize(NbOfSubdomains);
-    inputIdx.resize(NbOfSubdomains);
-
+    if(!physicalParamsIFS || NbOfSubdomains < 1)
+      libmesh_error_msg("Bad subdomain count in " << physicalParamsFile);
+    inputE.resize(NbOfSubdomains); inputMu.resize(NbOfSubdomains);
+    inputRho.resize(NbOfSubdomains); inputIdx.resize(NbOfSubdomains);
     for(int iii = 0; iii < NbOfSubdomains; ++iii)
     {
-      physicalParamsIFS >> inputE[iii];
-      physicalParamsIFS >> inputMu[iii];
-      physicalParamsIFS >> inputRho[iii];
-      physicalParamsIFS >> inputIdx[iii];
-
-      meanE += inputE[iii];
-      meanMu += inputMu[iii];
-      meanRho += inputRho[iii];
+      physicalParamsIFS >> inputE[iii] >> inputMu[iii] >> inputRho[iii] >> inputIdx[iii];
+      if(!physicalParamsIFS)
+        libmesh_error_msg("Truncated line " << iii + 2 << " in " << physicalParamsFile
+                          << ": expected E mu rho subdomain_id");
     }
-    meanE /= NbOfSubdomains;
-    meanMu /= NbOfSubdomains;
-    meanRho /= NbOfSubdomains;
-    physicalParamsIFS.close();
   }
 
-  if(nodes > 1)
-  {
-    SysComm.broadcast(NbOfSubdomains);
-    SysComm.broadcast(meanE);
-    SysComm.broadcast(meanMu);
-    SysComm.broadcast(meanRho);
-    if(rank != 0)
-    {
-      inputE.resize(NbOfSubdomains);
-      inputMu.resize(NbOfSubdomains);
-      inputRho.resize(NbOfSubdomains);
-      inputIdx.resize(NbOfSubdomains);
-    }
-    SysComm.broadcast(inputE);
-    SysComm.broadcast(inputMu);
-    SysComm.broadcast(inputRho);
-    SysComm.broadcast(inputIdx);
-  }
+  SysComm.broadcast(NbOfSubdomains);
+  inputE.resize(NbOfSubdomains); inputMu.resize(NbOfSubdomains);
+  inputRho.resize(NbOfSubdomains); inputIdx.resize(NbOfSubdomains);
+  SysComm.broadcast(inputE);
+  SysComm.broadcast(inputMu);
+  SysComm.broadcast(inputRho);
+  SysComm.broadcast(inputIdx);
 
-  // Mesh pointer
+  std::map<libMesh::subdomain_id_type, int> line_of;
+  for(int iii = 0; iii < NbOfSubdomains; ++iii)
+    line_of[static_cast<libMesh::subdomain_id_type>(inputIdx[iii])] = iii;
+
   const libMesh::MeshBase& mesh = es.get_mesh();
-
-  // Physical system and its "variables"
   libMesh::ExplicitSystem& physical_param_system = es.get_system<libMesh::ExplicitSystem>("PhysicalConstants");
   const libMesh::DofMap& physical_dof_map = physical_param_system.get_dof_map();
 
-  unsigned int physical_consts[2];
-  physical_consts[0] = physical_param_system.variable_number ("E");
-  physical_consts[1] = physical_param_system.variable_number ("mu");
-  physical_consts[2] = physical_param_system.variable_number ("rho");
+  const unsigned int physical_consts[3] = {
+    physical_param_system.variable_number("E"),
+    physical_param_system.variable_number("mu"),
+    physical_param_system.variable_number("rho") };
 
-  std::vector<libMesh::dof_id_type> physical_dof_indices_var;
-  libMesh::MeshBase::const_element_iterator       el     = mesh.active_local_elements_begin();
-  const libMesh::MeshBase::const_element_iterator end_el = mesh.active_local_elements_end();
+  std::vector<libMesh::dof_id_type> idx;
+  const libMesh::numeric_index_type first = physical_param_system.solution->first_local_index();
+  const libMesh::numeric_index_type last  = physical_param_system.solution->last_local_index();
 
-  int currentSubdomain = -1;
-
-  for ( ; el != end_el; ++el)
+  for(const libMesh::Elem* elem : mesh.active_local_element_ptr_range())
   {
-    const libMesh::Elem* elem = *el;
-
-    currentSubdomain = elem->subdomain_id()-1;
-
-    // Young modulus, E
-    physical_dof_map.dof_indices(elem, physical_dof_indices_var, physical_consts[0]);
-    libMesh::dof_id_type dof_index = physical_dof_indices_var[0];
-
-    if( (physical_param_system.solution->first_local_index() <= dof_index) &&
-    (dof_index < physical_param_system.solution->last_local_index()) )
+    auto it = line_of.find(elem->subdomain_id());
+    if(it == line_of.end())
+      libmesh_error_msg("Element " << elem->id() << " has subdomain id " << elem->subdomain_id()
+                        << ", which is not listed in " << physicalParamsFile);
+    const int l = it->second;
+    const double vals[3] = { inputE[l], inputMu[l], inputRho[l] };
+    for(int c = 0; c < 3; ++c)
     {
-      physical_param_system.solution->set(dof_index, inputE[currentSubdomain]);
+      physical_dof_map.dof_indices(elem, idx, physical_consts[c]);
+      if(first <= idx[0] && idx[0] < last)
+        physical_param_system.solution->set(idx[0], vals[c]);
     }
-
-    // Shear modulus, Mu
-    physical_dof_map.dof_indices (elem, physical_dof_indices_var, physical_consts[1]);
-    dof_index = physical_dof_indices_var[0];
-
-    if( (physical_param_system.solution->first_local_index() <= dof_index) &&
-    (dof_index < physical_param_system.solution->last_local_index()) )
-    {
-      physical_param_system.solution->set(dof_index, inputMu[currentSubdomain]);
-    }
-    
-    // Density, Rho
-    physical_dof_map.dof_indices (elem, physical_dof_indices_var, physical_consts[2]);
-    dof_index = physical_dof_indices_var[0];
-
-    if( (physical_param_system.solution->first_local_index() <= dof_index) &&
-    (dof_index < physical_param_system.solution->last_local_index()) )
-    {
-      physical_param_system.solution->set(dof_index, inputRho[currentSubdomain]);
-    }
-
   }
 
   physical_param_system.solution->close();
   physical_param_system.update();
+}
+
+void set_physical_properties(libMesh::EquationSystems& es, std::string& physicalParamsFile)
+{
+  // CArl-SSI: one entry point for both file formats, so every assembler accepts
+  // either.  A homogeneous file has three numbers on its first line (E mu rho);
+  // a heterogeneous one has a single integer (the number of subdomains).
+  const libMesh::Parallel::Communicator& SysComm = es.comm();
+  int n_tokens = 0;
+  if(SysComm.rank() == 0)
+  {
+    std::ifstream ifs(physicalParamsFile);
+    if(!ifs)
+      libmesh_error_msg("Cannot open physical parameters file " << physicalParamsFile);
+    std::string line;
+    std::getline(ifs, line);
+    std::istringstream ls(line);
+    std::string tok;
+    while(ls >> tok) ++n_tokens;
+  }
+  SysComm.broadcast(n_tokens);
+
+  if(n_tokens == 3)
+    set_homogeneous_physical_properties(es, physicalParamsFile);
+  else if(n_tokens == 1)
+    set_heterogeneous_physical_properties(es, physicalParamsFile);
+  else
+    libmesh_error_msg(physicalParamsFile << ": first line has " << n_tokens
+                      << " fields; expected 3 (E mu rho) or 1 (number of subdomains)");
 }
 
 libMesh::Real eval_lambda_1(libMesh::Real E, libMesh::Real mu)
@@ -344,6 +337,13 @@ void assemble_elasticity_with_weight(libMesh::EquationSystems& es,
   {
     // Get its pointer
     const libMesh::Elem* elem = *el;
+    // CArl-SSI: read the material of THIS element.  It used to be read once,
+    // from the first local element, which is wrong for a heterogeneous mesh and,
+    // in parallel, differs from rank to rank.
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, young_var);
+    localE = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, mu_var);
+    localMu = physical_param_system.current_solution(physical_dof_indices_var[0]);
 
     perf_log.push("Define DoF");
     // The total DoF indices, and those associated to each variable
@@ -536,6 +536,13 @@ void assemble_elasticity_with_weight_and_traction(libMesh::EquationSystems& es,
   {
     // Get its pointer
     const libMesh::Elem* elem = *el;
+    // CArl-SSI: read the material of THIS element.  It used to be read once,
+    // from the first local element, which is wrong for a heterogeneous mesh and,
+    // in parallel, differs from rank to rank.
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, young_var);
+    localE = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, mu_var);
+    localMu = physical_param_system.current_solution(physical_dof_indices_var[0]);
 
     perf_log.push("Define DoF");
     // The total DoF indices, and those associated to each variable

@@ -27,6 +27,26 @@ enum ExtSolverType {
 	LIBMESH_NONLINGEOM = 3
 };
 
+// [DYN] Multi-time-step coupling scheme
+//  GC : Gravouil & Combescure - continuity enforced at every fine sub-step,
+//       interface problem solved m times per coarse step.  Dissipative when
+//       dT_A != dt_B (Prakash & Hjelmstad 2004, section 6).
+//  PH : Prakash & Hjelmstad, IJNME 61:2183-2204 (2004) - continuity enforced
+//       only at the end of the coarse step, interface problem solved ONCE per
+//       coarse step, subdomain B driven through the sub-steps by the
+//       unbalanced free interface reaction S_j of subdomain A.  Energy
+//       preserving for general multi-time-step ratios.
+enum CouplingScheme {
+	COUPLING_GC = 0,
+	COUPLING_PH = 1
+};
+
+// [DYN-PH] How the subdomain-B block of the interface operator H is built
+enum PHOperatorType {
+	PH_OP_IMPULSE = 0, ///< closed form: gamma_B dt_B (m+1)/2 C_B Mtilde_B^-1 C_B^T
+	PH_OP_EXACT   = 1  ///< m-step ramped propagation of B (needs K_B as a matrix)
+};
+
 // Mediator space type
 enum MediatorType {
 	USE_MACRO = 0,

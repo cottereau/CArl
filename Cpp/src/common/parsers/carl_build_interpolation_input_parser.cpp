@@ -7,6 +7,8 @@
  */
 
 #include "carl_build_interpolation_input_parser.h"
+#include <algorithm>
+#include <cctype>
 
 void get_input_params(GetPot& field_parser,carl_build_interpolation_params& input_params) 
 {
@@ -79,6 +81,68 @@ if (field_parser.search(2, "NewmarkParametersB","NewmarkParameters")){
   } else{
     homemade_error_msg("[CArl Parameters]ERROR! Missing B Newmark parameters file!");
   }
+
+  // --- [PH] multi-time-step coupling scheme -------------------------------
+  input_params.coupling_scheme = carl::CouplingScheme::COUPLING_GC;
+  if (field_parser.search(1, "CouplingScheme")) {
+    std::string scheme;
+    scheme = field_parser.next(scheme);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+        [](unsigned char c){ return std::toupper(c); });
+    if (scheme == "GC") {
+      input_params.coupling_scheme = carl::CouplingScheme::COUPLING_GC;
+    } else if (scheme == "PH" || scheme == "PRAKASH") {
+      input_params.coupling_scheme = carl::CouplingScheme::COUPLING_PH;
+    } else {
+      homemade_error_msg("[CArl Parameters]ERROR! CouplingScheme must be GC or PH!");
+    }
+  }
+  std::cout << "- CouplingScheme: "
+            << (input_params.coupling_scheme == carl::CouplingScheme::COUPLING_PH
+                ? "PH (Prakash & Hjelmstad 2004)" : "GC (Gravouil & Combescure)")
+            << std::endl;
+
+  input_params.ph_operator = carl::PHOperatorType::PH_OP_IMPULSE;
+  if (field_parser.search(1, "PHInterfaceOperator")) {
+    std::string op;
+    op = field_parser.next(op);
+    std::transform(op.begin(), op.end(), op.begin(),
+        [](unsigned char c){ return std::toupper(c); });
+    if (op == "IMPULSE") {
+      input_params.ph_operator = carl::PHOperatorType::PH_OP_IMPULSE;
+    } else if (op == "EXACT") {
+      // Exact Schur complement (romain-Time-PH-clean): B's block is built by
+      // m ramped Newmark steps of B on every column of C_B^T, which needs K_B
+      // (and D_B if B is damped).  Affordable for a libMesh B; for SEM3D the
+      // same operator must be applied matrix-free (CG), never formed.
+      input_params.ph_operator = carl::PHOperatorType::PH_OP_EXACT;
+    } else {
+      homemade_error_msg("[CArl Parameters]ERROR! PHInterfaceOperator must be Impulse or Exact!");
+    }
+  }
+
+  input_params.path_stiffness_matrix_B = "";
+  input_params.path_damping_matrix_B = "";
+  if (field_parser.search(1, "StiffnessMatrixB"))
+    input_params.path_stiffness_matrix_B = field_parser.next(input_params.path_stiffness_matrix_B);
+  if (field_parser.search(1, "DampingMatrixB"))
+    input_params.path_damping_matrix_B = field_parser.next(input_params.path_damping_matrix_B);
+  if (input_params.ph_operator == carl::PHOperatorType::PH_OP_EXACT)
+  {
+    if (input_params.path_stiffness_matrix_B.empty())
+      homemade_error_msg("[CArl Parameters]ERROR! PHInterfaceOperator Exact needs StiffnessMatrixB.");
+    std::cout << "- PHInterfaceOperator: Exact (m ramped Newmark steps of B per mediator dof)" << std::endl;
+    std::cout << "- StiffnessMatrixB: " << input_params.path_stiffness_matrix_B << std::endl;
+    std::cout << "- DampingMatrixB: "
+              << (input_params.path_damping_matrix_B.empty() ? "(none)" : input_params.path_damping_matrix_B)
+              << std::endl;
+  }
+
+  // m = dT_A / dt_B, the same derivation as carl_loop_dyn_input_parser
+  input_params.inner_loop_times = std::max(
+      (int)(input_params.newmark_A.deltat / input_params.newmark_B.deltat), 1);
+  std::cout << "- InnerLoopTimes (m = dT_A/dt_B): "
+            << input_params.inner_loop_times << std::endl;
 
   // if (field_parser.search(1, "InverseNameA")) {
   //   input_params.path_inv_matrix_A = field_parser.next(input_params.path_inv_matrix_A);

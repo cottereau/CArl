@@ -21,9 +21,15 @@ struct carl_build_interpolation_params{
 
   std::string path_tilde_matrix_B;          ///< Path to mass tilde matrix for B
   std::string path_micro_coupling_matrix;   ///< Path to coupling matrix for B
+  std::string path_stiffness_matrix_B;      ///< [PH Exact] stiffness matrix of B
+  std::string path_damping_matrix_B;        ///< [PH Exact] damping matrix of B (optional)
   // std::string path_inv_matrix_B;            ///< Path to store the invert mass matrix for B
 
   std::string output_base;                  ///< Output base of results
+
+  carl::CouplingScheme coupling_scheme;     ///< GC (default) or PH
+  carl::PHOperatorType ph_operator;         ///< [PH] how H's B block is built
+  int inner_loop_times;                     ///< m = dT_A / dt_B, derived
   
   carl::NewmarkParams newmark_A;            ///< Newmark parameter for A
   carl::NewmarkParams newmark_B;            ///< Newmark parameter for B

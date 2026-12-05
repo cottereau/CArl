@@ -143,6 +143,8 @@ int main(int argc, char *argv[])
   MatCreateAIJ(WorldComm.get(), PETSC_DECIDE, PETSC_DECIDE, CmA, CnA, CmA, NULL, CnA, NULL, &mass_invert_couplingt_A);
 
   KSPCreate(WorldComm.get(),&kspA);
+  // tight default (PETSc's rtol 1e-5 shows up in H); -ksp_rtol still overrides
+  KSPSetTolerances(kspA, 1e-12, 1e-300, PETSC_DEFAULT, 10000);
   KSPSetFromOptions(kspA);
   KSPSetOperators(kspA,mass_A,mass_A);
   KSPSetUp(kspA);
@@ -178,6 +180,7 @@ int main(int argc, char *argv[])
         MatSetValue(mass_invert_couplingt_A,j+low,i,rowA[j],INSERT_VALUES);
       }
     }
+    VecRestoreArray(sol_vec_A, &rowA);
     // sys_rhs_vec_A.clear();
     // KSP_solver.clear();
 
@@ -196,9 +199,42 @@ int main(int argc, char *argv[])
   MatCreateAIJ(WorldComm.get(), PETSC_DECIDE, PETSC_DECIDE, CmB, CnB, CmB, NULL, CnB, NULL, &mass_invert_couplingt_B);
 
   KSPCreate(WorldComm.get(),&kspB);
+  // tight default (PETSc's rtol 1e-5 shows up in H); -ksp_rtol still overrides
+  KSPSetTolerances(kspB, 1e-12, 1e-300, PETSC_DEFAULT, 10000);
   KSPSetFromOptions(kspB);
   KSPSetOperators(kspB,mass_B,mass_B);
   KSPSetUp(kspB);
+
+  // [PH Exact] R_B f = terminal velocity of B started from rest and loaded by
+  // the ramp (j/m) f over its m sub-steps (romain-Time-PH-clean, README sec. 2).
+  // Every column of C_B^T is pushed through B's own Newmark scheme, stiffness
+  // and damping included; the Impulse closed form neglects both.
+  const bool ph_exact =
+      input_params.coupling_scheme == carl::CouplingScheme::COUPLING_PH &&
+      input_params.ph_operator == carl::PHOperatorType::PH_OP_EXACT;
+  Mat stiff_B = NULL, damp_B = NULL;
+  Vec uB = NULL, vB = NULL, aB = NULL, rB = NULL, tB = NULL;
+  if (ph_exact)
+  {
+    MatCreate(WorldComm.get(), &stiff_B);
+    carl::read_PETSC_matrix(stiff_B, input_params.path_stiffness_matrix_B, WorldComm.get());
+    if (!input_params.path_damping_matrix_B.empty())
+    {
+      MatCreate(WorldComm.get(), &damp_B);
+      carl::read_PETSC_matrix(damp_B, input_params.path_damping_matrix_B, WorldComm.get());
+    }
+    VecDuplicate(sol_vec_B, &uB);
+    VecDuplicate(sol_vec_B, &vB);
+    VecDuplicate(sol_vec_B, &aB);
+    VecDuplicate(sol_vec_B, &rB);
+    VecDuplicate(sol_vec_B, &tB);
+    if (rank == 0)
+      std::cout << " > PH Exact: " << input_params.inner_loop_times
+                << " ramped Newmark steps of B (beta = " << input_params.newmark_B.beta
+                << ", gamma = " << input_params.newmark_B.gamma
+                << ", dt = " << input_params.newmark_B.deltat << ") per column of C_B^T"
+                << (damp_B ? ", damped" : ", undamped") << std::endl;
+  }
 
   for (i = 0; i < CnB; i++){
     MatGetColumnVector(transpose_coupling_matrix_B, CT_column_vec_B, i);
@@ -216,7 +252,35 @@ int main(int argc, char *argv[])
     // // Solve!
     // KSP_solver.solve(sys_mat_B,sys_sol_vec,sys_rhs_vec_B,1e-9,1000);
     
-    KSPSolve(kspB,CT_column_vec_B,sol_vec_B);
+    if (!ph_exact)
+    {
+      KSPSolve(kspB,CT_column_vec_B,sol_vec_B);
+    }
+    else
+    {
+      const int    mB = input_params.inner_loop_times;
+      const double dt = input_params.newmark_B.deltat;
+      const double bt = input_params.newmark_B.beta;
+      const double gm = input_params.newmark_B.gamma;
+      VecZeroEntries(uB); VecZeroEntries(vB); VecZeroEntries(aB);
+      for (int js = 1; js <= mB; ++js)
+      {
+        // predictors
+        VecAXPY(uB, dt, vB);
+        VecAXPY(uB, (0.5 - bt) * dt * dt, aB);
+        VecAXPY(vB, (1.0 - gm) * dt, aB);
+        // rhs = (j/m) f - K u_pred - D v_pred
+        MatMult(stiff_B, uB, rB);
+        VecScale(rB, -1.0);
+        VecAXPY(rB, (double) js / (double) mB, CT_column_vec_B);
+        if (damp_B) { MatMult(damp_B, vB, tB); VecAXPY(rB, -1.0, tB); }
+        KSPSolve(kspB, rB, aB);
+        // correctors
+        VecAXPY(uB, bt * dt * dt, aB);
+        VecAXPY(vB, gm * dt, aB);
+      }
+      VecCopy(vB, sol_vec_B);
+    }
 
     VecGetLocalSize(sol_vec_B, &local_column);
 
@@ -229,6 +293,7 @@ int main(int argc, char *argv[])
         MatSetValue(mass_invert_couplingt_B,j+low,i,rowB[j],INSERT_VALUES);
       }
     }
+    VecRestoreArray(sol_vec_B, &rowB);
     // sys_rhs_vec_B.clear();
     // KSP_solver.clear();
   }
@@ -263,10 +328,65 @@ int main(int argc, char *argv[])
               
   // - Linear scale and addition
   perf_log.push("Linear scale and addition");
-  //H_2=H_2*alpha_B
-  MatScale(H_2,input_params.newmark_B.deltat*input_params.newmark_B.deltat*input_params.newmark_B.beta);
-  //H_1=H_1*alpha_A+H_2
-  MatAYPX(H_1,input_params.newmark_A.deltat*input_params.newmark_A.deltat*input_params.newmark_A.beta,H_2, SAME_NONZERO_PATTERN);
+  //
+  // H = s_A * C_A Mtilde_A^-1 C_A^T + s_B * C_B Mtilde_B^-1 C_B^T
+  //
+  // The two scale factors are what distinguishes the coupling schemes.  In both
+  // cases s_k is the sensitivity, at the instant where continuity is imposed, of
+  // the coupled quantity of subdomain k to a unit interface reaction.
+  //
+  //  GC (Gravouil & Combescure, as originally implemented here): continuity of
+  //      DISPLACEMENTS at every fine sub-step, so
+  //          s_k = beta_k dt_k^2        (U_link = beta dt^2 a_link)
+  //      This degenerates for an explicit subdomain: beta_B = 0 wipes out the
+  //      whole B block of H and U_B_link, and the constraint collapses to a
+  //      one-way kinematic condition.
+  //
+  //  PH (Prakash & Hjelmstad 2004, eq. 50-52): continuity of VELOCITIES at the
+  //      end of the coarse step only, H = C_A dot{Y}_m^A + C_B dot{Y}_m^B with
+  //      Y = M^-1 C.
+  //        - subdomain A advances by one single step dT, so
+  //              dot{Y}_m^A = gamma_A dT Mtilde_A^-1 C_A^T
+  //        - subdomain B is advanced m steps under an interface load ramped
+  //          linearly to unity (paper, section 4.1.2).  Summing the m velocity
+  //          increments while neglecting B's stiffness feedback over one coarse
+  //          step gives the closed form
+  //              dot{Y}_m^B ~ gamma_B dt (1+2+...+m)/m Mtilde_B^-1 C_B^T
+  //                         = gamma_B dt (m+1)/2 Mtilde_B^-1 C_B^T
+  //          which stays non-zero for beta_B = 0.  This is PHInterfaceOperator
+  //          Impulse; the exact operator needs m ramped steps of B per interface
+  //          dof, unaffordable when B is SEM3D (matrix-free K).  Any error left
+  //          in H shows up only as a residual of the interface constraint, which
+  //          can be removed by iterating on it with H as the preconditioner.
+  //
+  double scale_A, scale_B;
+  if (input_params.coupling_scheme == carl::CouplingScheme::COUPLING_PH)
+  {
+    const double m = (double) input_params.inner_loop_times;
+    scale_A = input_params.newmark_A.gamma * input_params.newmark_A.deltat;
+    scale_B = input_params.newmark_B.gamma * input_params.newmark_B.deltat
+              * 0.5 * (m + 1.0);
+    // Exact: the B block already IS C_B R_B C_B^T, velocities included
+    if (ph_exact) scale_B = 1.0;
+    std::cout << " > PH interface operator (velocity continuity at t_m):"  << std::endl;
+  }
+  else
+  {
+    scale_A = input_params.newmark_A.beta * input_params.newmark_A.deltat
+                                         * input_params.newmark_A.deltat;
+    scale_B = input_params.newmark_B.beta * input_params.newmark_B.deltat
+                                         * input_params.newmark_B.deltat;
+    std::cout << " > GC interface operator (displacement continuity at every sub-step):" << std::endl;
+  }
+  std::cout << "     scale_A = " << scale_A << " , scale_B = " << scale_B << std::endl;
+  if (scale_A == 0.0 && scale_B == 0.0)
+    homemade_error_msg("[CArl]ERROR! Both interface operator scales are zero - H would be singular.");
+  if (scale_B == 0.0)
+    std::cout << "   !!! WARNING: scale_B = 0, subdomain B cannot react to the "
+                 "interface force. With an explicit B (beta_B = 0) use CouplingScheme PH." << std::endl;
+
+  MatScale(H_2, scale_B);
+  MatAYPX(H_1, scale_A, H_2, SAME_NONZERO_PATTERN);
   perf_log.pop("Linear scale and addition");
 
   // --- Output interpolation matrix
@@ -303,6 +423,9 @@ int main(int argc, char *argv[])
   VecDestroy(&sol_vec_B);
   KSPDestroy(&kspA);
   KSPDestroy(&kspB);
+  if (stiff_B) MatDestroy(&stiff_B);
+  if (damp_B)  MatDestroy(&damp_B);
+  if (uB) { VecDestroy(&uB); VecDestroy(&vB); VecDestroy(&aB); VecDestroy(&rB); VecDestroy(&tB); }
 
   perf_log.pop("Clean up");
   

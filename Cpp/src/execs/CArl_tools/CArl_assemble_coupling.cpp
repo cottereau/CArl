@@ -221,11 +221,14 @@ int main(int argc, char** argv) {
         WorldComm,
         mesh_inter,
         local_inter_table_filename,
-        input_params.equivalence_table_restrict_micro_file,
+        // CArl-SSI: the intersection tables store (A, B) pairs whatever the
+        // mediator is, so the tables go in that order here too.  Upstream
+        // swapped them, which looked A ids up in B's table (unordered_map::at).
         input_params.equivalence_table_restrict_BIG_file,
+        input_params.equivalence_table_restrict_micro_file,
 
-        equivalence_table_micro_to_R_micro,
         equivalence_table_BIG_to_R_BIG,
+        equivalence_table_micro_to_R_micro,
 
         local_intersection_pairs_map,
         local_intersection_restricted_pairs_map,
@@ -235,13 +238,22 @@ int main(int argc, char** argv) {
   // Build mappings with the intersections of the mediator mesh with the micro and macro meshes - used to preallocate the coupling matrices
   std::unordered_multimap<int,int> inter_mediator_BIG;
   std::unordered_multimap<int,int> inter_mediator_micro;
-  carl::set_global_mediator_system_intersection_lists(
-      WorldComm,
-      global_inter_table_filename,
-      equivalence_table_BIG_to_R_BIG,
-      equivalence_table_R_BIG_to_BIG,
-      inter_mediator_BIG,
-      inter_mediator_micro);
+  if(input_params.mediator_type == carl::MediatorType::USE_MICRO)
+    carl::set_global_mediator_system_intersection_lists_mediator_B(   // CArl-SSI
+        WorldComm,
+        global_inter_table_filename,
+        equivalence_table_micro_to_R_micro,
+        equivalence_table_R_micro_to_micro,
+        inter_mediator_BIG,
+        inter_mediator_micro);
+  else
+    carl::set_global_mediator_system_intersection_lists(
+        WorldComm,
+        global_inter_table_filename,
+        equivalence_table_BIG_to_R_BIG,
+        equivalence_table_R_BIG_to_BIG,
+        inter_mediator_BIG,
+        inter_mediator_micro);
   perf_log.pop("Equivalence / intersection tables","Read files:");
 
   // --- Generate the equation systems
@@ -328,6 +340,10 @@ int main(int argc, char** argv) {
 
   // Use H1 norm
   CoupledMatrices.use_H1_coupling("MicroSys");
+
+  // CArl-SSI: tell the assembler which restricted mesh carries the mediator
+  CoupledMatrices.set_mediator_on_micro(
+      input_params.mediator_type == carl::MediatorType::USE_MICRO);
 
   // Assemble!
   CoupledMatrices.assemble_coupling_elasticity_3D_parallel("BigSys","MicroSys",

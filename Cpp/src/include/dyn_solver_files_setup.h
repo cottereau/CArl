@@ -70,6 +70,11 @@ protected:
     bool m_bSetProgressionInput;
     std::string progression_input_filename;
 
+    void generate_libmesh_external_solver_scripts_LOCAL();   ///< Generate plain shell script to launch external solver (LOCAL)
+    void generate_combined_scripts_LOCAL();    ///< Generate `Afree.sh` and so on for LOCAL
+    void generate_inner_operation_scripts_LOCAL();   ///< Generate `inner_ope_Afree.sh` and so on for LOCAL
+    void print_LOCAL_script(const std::string& output_filename,
+        const std::string& command_to_run);   ///< Print a plain shell script running one operation in the current allocation.
     void generate_libmesh_external_solver_scripts_SLURM();   ///< Generate SLURM script to launch external solver
     void generate_combined_scripts_SLURM();    ///< Generate `Afree.sh` and so on for SLRUM
     void generate_inner_operation_scripts_SLURM();   ///< Generate `inner_ope_Afree.sh` and so on for SLRUM

@@ -4,6 +4,26 @@
 
 using namespace libMesh;
 
+
+// CArl-SSI: row-sum mass lumping.  SEM3D's mass is diagonal by construction (GLL
+// collocation) and it integrates explicitly; the libMesh stand-in for it gets the
+// same structure by lumping each element's mass before Mtilde = M + beta dt^2 K +
+// gamma dt C is formed.  With beta = 0 and C = 0, Mtilde is then exactly diagonal.
+// Row sums of a Q1 hex mass matrix are positive, and they preserve the total
+// mass, so sum_ij M_ij (the check in check_band.py) is unchanged by lumping.
+static bool s_lump_mass = false;
+void set_mass_lumping(bool lump) { s_lump_mass = lump; }
+
+static void lump_rows(libMesh::DenseSubMatrix<libMesh::Number>& SubM, const unsigned int n)
+{
+  for (unsigned int iii = 0; iii < n; iii++)
+  {
+    libMesh::Number row = 0;
+    for (unsigned int jjj = 0; jjj < n; jjj++) { row += SubM(iii, jjj); SubM(iii, jjj) = 0; }
+    SubM(iii, iii) = row;
+  }
+}
+
 void Update_SubM( libMesh::DenseSubMatrix<libMesh::Number>& SubM,
   unsigned int qp,const std::vector<std::vector<libMesh::Real>> & phi,
   const unsigned int n_components,const unsigned int n_u_dofs,const unsigned int n_v_dofs,
@@ -161,6 +181,15 @@ void assemble_dynamic_elasticity_with_weight(libMesh::EquationSystems& es,
   {
     // Get its pointer
     const libMesh::Elem* elem = *el;
+    // CArl-SSI: read the material of THIS element.  It used to be read once,
+    // from the first local element, which is wrong for a heterogeneous mesh and,
+    // in parallel, differs from rank to rank.
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, young_var);
+    localE = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, mu_var);
+    localMu = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, rho_var);
+    localRho = physical_param_system.current_solution(physical_dof_indices_var[0]);
 
     perf_log.push("Define DoF");
     // The total DoF indices, and those associated to each variable
@@ -273,6 +302,11 @@ void assemble_dynamic_elasticity_with_weight(libMesh::EquationSystems& es,
       perf_log.pop("Element Mass/Stiffness","Matrix element calculations");
     }
     perf_log.pop("Stiffness/Mass Matrix manipulations");
+    // CArl-SSI: lumped mass (CM = 0 is assumed: C was built from the consistent M)
+    if (s_lump_mass)
+    {
+      lump_rows(Muu, n_u_dofs); lump_rows(Mvv, n_v_dofs); lump_rows(Mww, n_w_dofs);
+    }
 
     // Apply constraints
     perf_log.push("Constraints","Matrix element calculations");
@@ -446,6 +480,15 @@ void assemble_dynamic_elasticity_with_weight_and_traction(libMesh::EquationSyste
   {
     // Get its pointer
     const libMesh::Elem* elem = *el;
+    // CArl-SSI: read the material of THIS element.  It used to be read once,
+    // from the first local element, which is wrong for a heterogeneous mesh and,
+    // in parallel, differs from rank to rank.
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, young_var);
+    localE = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, mu_var);
+    localMu = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, rho_var);
+    localRho = physical_param_system.current_solution(physical_dof_indices_var[0]);
 
     perf_log.push("Define DoF");
     // The total DoF indices, and those associated to each variable
@@ -584,6 +627,11 @@ void assemble_dynamic_elasticity_with_weight_and_traction(libMesh::EquationSyste
       }
     }
     perf_log.pop("Stiffness/Mass Matrix manipulations");
+    // CArl-SSI: lumped mass (CM = 0 is assumed: C was built from the consistent M)
+    if (s_lump_mass)
+    {
+      lump_rows(Muu, n_u_dofs); lump_rows(Mvv, n_v_dofs); lump_rows(Mww, n_w_dofs);
+    }
 
     // Apply constraints
     perf_log.push("Constraints","Matrix element calculations");
@@ -751,6 +799,15 @@ int traction_boundary_id, std::vector<double> traction_density, carl::NewmarkPar
   {
     // Get its pointer
     const libMesh::Elem* elem = *el;
+    // CArl-SSI: read the material of THIS element.  It used to be read once,
+    // from the first local element, which is wrong for a heterogeneous mesh and,
+    // in parallel, differs from rank to rank.
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, young_var);
+    localE = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, mu_var);
+    localMu = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, rho_var);
+    localRho = physical_param_system.current_solution(physical_dof_indices_var[0]);
 
     perf_log.push("Define DoF");
     // The total DoF indices, and those associated to each variable
@@ -881,6 +938,11 @@ int traction_boundary_id, std::vector<double> traction_density, carl::NewmarkPar
       }
     }
     perf_log.pop("Stiffness/Mass Matrix manipulations");
+    // CArl-SSI: lumped mass (CM = 0 is assumed: C was built from the consistent M)
+    if (s_lump_mass)
+    {
+      lump_rows(Muu, n_u_dofs); lump_rows(Mvv, n_v_dofs); lump_rows(Mww, n_w_dofs);
+    }
 
     // Apply constraints
     perf_log.push("Constraints","Matrix element calculations");
@@ -1175,6 +1237,15 @@ void assemble_matrices_dynamic_with_weight(  libMesh::EquationSystems& es,
   {
     // Get its pointer
     const libMesh::Elem* elem = *el;
+    // CArl-SSI: read the material of THIS element.  It used to be read once,
+    // from the first local element, which is wrong for a heterogeneous mesh and,
+    // in parallel, differs from rank to rank.
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, young_var);
+    localE = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, mu_var);
+    localMu = physical_param_system.current_solution(physical_dof_indices_var[0]);
+    physical_dof_map.dof_indices(elem, physical_dof_indices_var, rho_var);
+    localRho = physical_param_system.current_solution(physical_dof_indices_var[0]);
 
     perf_log.push("Define DoF");
     // The total DoF indices, and those associated to each variable

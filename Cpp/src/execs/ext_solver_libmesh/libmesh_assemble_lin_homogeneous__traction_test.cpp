@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
   equation_systems.init();
 
   // Homogeneous properties for the macro system
-  set_homogeneous_physical_properties(equation_systems, input_params.physical_params_file);
+  set_physical_properties(equation_systems, input_params.physical_params_file);
 
   // Set the weight function object
   weight_parameter_function  system_weight(mesh_weight);

@@ -274,6 +274,7 @@ protected:
   bool m_bHasAssembled_BIG;
   bool m_bUseNullSpace_BIG;
   bool m_bHasDefinedMeshRestrictions;
+  bool m_bMediatorOnMicro = false;  ///< CArl-SSI: mediator = restricted micro (B) mesh instead of restricted BIG (A)
 
   // -> Coupling constant maps
   std::map<std::string, double> m_coupling_rigidityMap;
@@ -412,6 +413,9 @@ public:
 
   void print_PETSC_matrices(const std::string& name, const std::string& outputRoot = "coupling");
   void use_H1_coupling(std::string name);
+
+  /// CArl-SSI: the mediator is the restricted micro (B) mesh (MediatorMesh UseRestricted_B)
+  void set_mediator_on_micro(bool on_micro) { m_bMediatorOnMicro = on_micro; }
 
   void use_L2_coupling(std::string name);
 

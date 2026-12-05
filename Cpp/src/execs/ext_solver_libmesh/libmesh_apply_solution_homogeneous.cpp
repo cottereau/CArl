@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
   equation_systems.init();
 
   // Homogeneous physical properties
-  set_homogeneous_physical_properties(equation_systems, input_params.physical_params_file);
+  set_physical_properties(equation_systems, input_params.physical_params_file);
 
   // Read the solution vector
   libMesh::PetscVector<libMesh::Real> * sol_vec_ptr = libMesh::cast_ptr<libMesh::PetscVector<libMesh::Real> * >(elasticity_system.solution.get());

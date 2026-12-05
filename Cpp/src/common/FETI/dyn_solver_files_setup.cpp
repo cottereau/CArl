@@ -149,7 +149,7 @@ void Dyn_Solver_Files_Setup::generate_libmesh_external_solver_script()
 
   switch (m_input_params.scheduler)
   {
-    case ClusterSchedulerType::LOCAL :  homemade_error_msg("Scheduler not implemented yet!");
+    case ClusterSchedulerType::LOCAL :  this->generate_libmesh_external_solver_scripts_LOCAL();
             break;
 
     case ClusterSchedulerType::PBS :    homemade_error_msg("Scheduler not implemented yet!");
@@ -248,7 +248,7 @@ void Dyn_Solver_Files_Setup::generate_inner_operation_script()
 
   switch (m_input_params.scheduler)
   {
-    case ClusterSchedulerType::LOCAL :  homemade_error_msg("Scheduler not implemented yet!");
+    case ClusterSchedulerType::LOCAL :  this->generate_inner_operation_scripts_LOCAL();
             break;
 
     case ClusterSchedulerType::PBS :    homemade_error_msg("Scheduler not implemented yet!");
@@ -362,7 +362,7 @@ void Dyn_Solver_Files_Setup::generate_combined_scripts(){
 
   switch (m_input_params.scheduler)
   {
-    case ClusterSchedulerType::LOCAL :  homemade_error_msg("Scheduler not implemented yet!");
+    case ClusterSchedulerType::LOCAL :  this->generate_combined_scripts_LOCAL();
             break;
 
     case ClusterSchedulerType::PBS :    homemade_error_msg("Scheduler not implemented yet!");
@@ -459,5 +459,112 @@ void Dyn_Solver_Files_Setup::generate_progression_inputs(){
 
 
 
+
+
+
+// ---------------------------------------------------------------------------
+//  LOCAL "scheduler": no batch system.  Every operation becomes a plain shell
+//  script that runs the step in the *current* allocation, through the launcher
+//  given by `InnerSolverLaunchHead` / `ExtSolverLaunchScript*`.  The chain is
+//  NOT self-perpetuating here: each CArl_loop_dyn_* executable only prints the
+//  name of the next script when the scheduler is LOCAL, so an external driver
+//  walks the state machine by reading `iteration_progression.txt`.
+//  (see scripts/carl_dyn_driver.sh)
+// ---------------------------------------------------------------------------
+void Dyn_Solver_Files_Setup::print_LOCAL_script(const std::string& output_filename,
+    const std::string& command_to_run)
+{
+  std::ofstream output_script(output_filename);
+  output_script << "#!/bin/bash" << std::endl;
+  output_script << "set -euo pipefail" << std::endl;
+  output_script << command_to_run << std::endl;
+  output_script.close();
+};
+
+void Dyn_Solver_Files_Setup::generate_libmesh_external_solver_scripts_LOCAL(){
+  homemade_assert_msg(m_bInputParamsSet,"Input parameters not set yet!");
+  homemade_assert_msg(m_bScratchFolderExists,"Scratch folder not set yet!");
+  homemade_assert_msg(m_bSetExternalSolversInputFiles,"External solver input files not set yet!");
+
+  if(m_comm.rank() == 0)
+  {
+    this->print_LOCAL_script(m_ext_solver_Afree_script_filename,
+        m_input_params.ext_solver_launch_script_A + " " + m_ext_solver_Afree_input_filename);
+    this->print_LOCAL_script(m_ext_solver_Bfree_script_filename,
+        m_input_params.ext_solver_launch_script_B + " " + m_ext_solver_Bfree_input_filename);
+    this->print_LOCAL_script(m_ext_solver_coupling_script_filename,
+        m_input_params.ext_solver_launch_script_general + " " + m_ext_solver_coupling_input_filename);
+    this->print_LOCAL_script(m_ext_solver_Blink_script_filename,
+        m_input_params.ext_solver_launch_script_B + " " + m_ext_solver_Blink_input_filename);
+    this->print_LOCAL_script(m_ext_solver_Alink_script_filename,
+        m_input_params.ext_solver_launch_script_A + " " + m_ext_solver_Alink_input_filename);
+  }
+}
+
+void Dyn_Solver_Files_Setup::generate_inner_operation_scripts_LOCAL(){
+  homemade_assert_msg(m_bInputParamsSet,"Input parameters not set yet!");
+  homemade_assert_msg(m_bScratchFolderExists,"Scratch folder not set yet!");
+  homemade_assert_msg(m_bSetExternalSolversInputFiles,"External solver input files not set yet!");
+  homemade_assert_msg(m_bSetExternalSolversScripts,"External solver script files not set yet!");
+
+  if(m_comm.rank() == 0)
+  {
+    const std::string head  = m_input_params.inner_solver_launch_head;
+    const std::string entry = " -i " + m_input_params.general_entry_file_path;
+
+    this->print_LOCAL_script(m_inner_operation_Afree_script_filename,
+        head + " $CARLBUILD/CArl_loop_dyn_Afree" + entry);
+    this->print_LOCAL_script(m_inner_operation_Bfree_script_filename,
+        head + " $CARLBUILD/CArl_loop_dyn_Bfree" + entry);
+    this->print_LOCAL_script(m_inner_operation_coupling_script_filename,
+        head + " $CARLBUILD/CArl_loop_dyn_coupling" + entry);
+    this->print_LOCAL_script(m_inner_operation_pre_Blink_script_filename,
+        head + " $CARLBUILD/CArl_loop_dyn_pre_Blink" + entry);
+    this->print_LOCAL_script(m_inner_operation_pre_Alink_script_filename,
+        head + " $CARLBUILD/CArl_loop_dyn_pre_Alink" + entry);
+    this->print_LOCAL_script(m_inner_operation_Blink_script_filename,
+        head + " $CARLBUILD/CArl_loop_dyn_Blink" + entry);
+    this->print_LOCAL_script(m_inner_operation_Alink_script_filename,
+        head + " $CARLBUILD/CArl_loop_dyn_Alink" + entry);
+  }
+}
+
+void Dyn_Solver_Files_Setup::generate_combined_scripts_LOCAL(){
+  homemade_assert_msg(m_bInputParamsSet,"Input parameters not set yet!");
+  homemade_assert_msg(m_bScratchFolderExists,"Scratch folder not set yet!");
+  homemade_assert_msg(m_bSetExternalSolversInputFiles,"External solver input files not set yet!");
+  homemade_assert_msg(m_bSetExternalSolversScripts,"External solver script files not set yet!");
+  homemade_assert_msg(m_bSetInnerOperationScripts,"Inner operation script files not set yet!");
+
+  if(m_comm.rank() == 0)
+  {
+    // Afree : solve Mtilde_A a_A_free = rhs_A_free, then Newmark predictor of A
+    this->print_LOCAL_script(m_Afree_combined_filename,
+        ". " + m_ext_solver_Afree_script_filename + "\n" +
+        ". " + m_inner_operation_Afree_script_filename);
+
+    // Bfree : idem for B
+    this->print_LOCAL_script(m_Bfree_combined_filename,
+        ". " + m_ext_solver_Bfree_script_filename + "\n" +
+        ". " + m_inner_operation_Bfree_script_filename);
+
+    // coupling : build rhs_inter, solve H Lambda = rhs_inter, build rhs_B_link
+    this->print_LOCAL_script(m_coupling_combined_filename,
+        ". " + m_inner_operation_coupling_script_filename + "\n" +
+        ". " + m_ext_solver_coupling_script_filename + "\n" +
+        ". " + m_inner_operation_pre_Blink_script_filename);
+
+    // Blink : solve Mtilde_B a_B_link = rhs_B_link, correct B, advance inner loop
+    this->print_LOCAL_script(m_Blink_combined_filename,
+        ". " + m_ext_solver_Blink_script_filename + "\n" +
+        ". " + m_inner_operation_Blink_script_filename);
+
+    // Alink : build rhs_A_link, solve, correct A, advance outer loop
+    this->print_LOCAL_script(m_Alink_combined_filename,
+        ". " + m_inner_operation_pre_Alink_script_filename + "\n" +
+        ". " + m_ext_solver_Alink_script_filename + "\n" +
+        ". " + m_inner_operation_Alink_script_filename);
+  }
+}
 
 }

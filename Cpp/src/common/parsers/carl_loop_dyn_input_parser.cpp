@@ -313,6 +313,100 @@ void get_input_params(GetPot& field_parser,
         homemade_error_msg("[CArl Parameters]ERROR! Missing B Newmark parameters file!");
       }
 
+  // --- Multi-time-step coupling scheme -----------------------------------
+  //  GC : Gravouil & Combescure. Displacement continuity at every fine sub-step,
+  //       interface problem solved m times per coarse step. This is what CArl
+  //       has always done; it is dissipative for dT_A != dt_B and degenerates
+  //       entirely for an explicit subdomain B (beta_B = 0).
+  //  PH : Prakash & Hjelmstad, IJNME 61:2183-2204 (2004). Velocity continuity at
+  //       the end of the coarse step only, interface problem solved ONCE per
+  //       coarse step, and B driven through its sub-steps by A's unbalanced free
+  //       interface reaction S_j. Energy preserving for any m.
+  input_params.coupling_scheme = carl::CouplingScheme::COUPLING_GC;
+  if (field_parser.search(1, "CouplingScheme")) {
+    std::string scheme;
+    scheme = field_parser.next(scheme);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+        [](unsigned char c){ return std::toupper(c); });
+    if (scheme == "GC") {
+      input_params.coupling_scheme = carl::CouplingScheme::COUPLING_GC;
+    } else if (scheme == "PH" || scheme == "PRAKASH") {
+      input_params.coupling_scheme = carl::CouplingScheme::COUPLING_PH;
+    } else {
+      homemade_error_msg("[CArl Parameters]ERROR! CouplingScheme must be GC or PH!");
+    }
+  }
+  std::cout << "- CouplingScheme: "
+            << (input_params.coupling_scheme == carl::CouplingScheme::COUPLING_PH
+                ? "PH (Prakash & Hjelmstad 2004)" : "GC (Gravouil & Combescure)")
+            << std::endl;
+
+  // --- [PH] A's unbalanced free interface reaction S_j --------------------
+  //
+  //  DEFAULT ON since the Arlequin projection was derived and implemented.
+  //
+  //  History, kept because it is the one genuine method-level incompatibility
+  //  between the paper and CArl.  In Prakash & Hjelmstad the coupling operator
+  //  C^k is a BOOLEAN matrix that merely selects the interface degrees of
+  //  freedom ("C^k is a boolean matrix of dimension L x N_k that operates on
+  //  nodal vectors from subdomain k, picks out the degrees of freedom lying
+  //  along Gamma_b", section 3).  S_j = C^A (P^A_j - M^A Vddot^A_j - K^A V^A_j)
+  //  is then an interface FORCE, in the same units as the nodal residual.
+  //
+  //  CArl is not FETI-on-a-matching-interface but Arlequin-on-an-overlap, and
+  //  its C^k is the coupling operator kappa (e^2 int grad u : grad v + int u.v)
+  //  mapping a model space to the mediator space.  Applying it to a force
+  //  residual is dimensionally meaningless: with kappa = 1.62e8 and e = 2.5 it
+  //  inflates the residual by ~9 orders of magnitude, and B's first sub-step of
+  //  the second coarse step gets a spurious impulse (measured: ||V_B|| jumping
+  //  from 2.1e-8 to 1.5e1 in one sub-step).
+  //
+  //  The fix: redo PH's step with the Arlequin operator.  Projecting A's
+  //  intermediate equilibrium onto the mediator space gives
+  //      G_A Lambda_j = C_A (P_j - M_A Uddot_j - K_A U_j),   G_A = C_A C_A^T
+  //   => Lambda_j = G_A^-1 S_j~ + (j/m) Lambda_m
+  //  which is eq. 40 again whenever G_A = I.  ph_build_gram_matrix() forms G_A
+  //  once and ph_free_imbalance() solves against it, so the term is now
+  //  dimensionally consistent and is applied by default.
+  //
+  //  Setting it OFF still leaves a valid, if less accurate, scheme: B
+  //  sub-cycles freely and the velocity constraint is enforced once at t_m,
+  //  which is the part that removes GC's dissipation and admits beta_B = 0.
+  // Time-PH (romain-Time-PH-clean) replaces S_j by the Lambda^0 term below:
+  // OFF by default since then.
+  input_params.bPHImbalance = false;
+  if (field_parser.search(1, "PHImbalance")) {
+    std::string v;
+    v = field_parser.next(v);
+    std::transform(v.begin(), v.end(), v.begin(),
+        [](unsigned char c){ return std::toupper(c); });
+    input_params.bPHImbalance = (v == "ON" || v == "TRUE" || v == "YES" || v == "1");
+  }
+  if (input_params.coupling_scheme == carl::CouplingScheme::COUPLING_PH)
+    std::cout << "- PHImbalance (A's S_j applied to B): "
+              << (input_params.bPHImbalance
+                  ? "ON - projected through G_A = C_A C_A^T (PH paper, eq. 33)"
+                  : "OFF [default]") << std::endl;
+
+  // Time-PH: Lambda^j = (1 - j/m) Lambda^0 + (j/m) Lambda^m, so B's free
+  // sub-cycle carries s_B (1 - j/m) C_B^T Lambda^0 (README_Time_PH.md sec. 2)
+  input_params.bPHLambda0 = true;
+  if (field_parser.search(1, "PHLambdaInterpolation")) {
+    std::string v;
+    v = field_parser.next(v);
+    std::transform(v.begin(), v.end(), v.begin(),
+        [](unsigned char c){ return std::toupper(c); });
+    input_params.bPHLambda0 = (v == "ON" || v == "TRUE" || v == "YES" || v == "1");
+  }
+  if (input_params.coupling_scheme == carl::CouplingScheme::COUPLING_PH)
+  {
+    std::cout << "- PHLambdaInterpolation ((1-j/m) C_B^T Lambda^0 on B's free rhs): "
+              << (input_params.bPHLambda0 ? "ON [default]" : "OFF") << std::endl;
+    if (input_params.bPHLambda0 && input_params.bPHImbalance)
+      homemade_error_msg("[CArl Parameters]ERROR! PHImbalance and PHLambdaInterpolation "
+          "are two different predictors for B's sub-cycle - turn one OFF.");
+  }
+
   if (field_parser.search(1, "SimulationDuration")) {
     input_params.simulation_duration = field_parser.next(input_params.simulation_duration);
     std::cout << "- SimulationDuration: "<< input_params.simulation_duration << std::endl;

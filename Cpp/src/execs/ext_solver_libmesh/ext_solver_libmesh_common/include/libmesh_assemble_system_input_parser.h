@@ -23,6 +23,7 @@ struct libmesh_assemble_input_params {
   std::string output_base;  ///< Output filename base.
   bool bCalculateRBVectors; ///< Build and export the rigid body modes vectors?
   bool dynamic_analysis; // dynamic analysis
+  bool lumped_mass;      ///< CArl-SSI: row-sum lump the element mass (key "LumpedMass"). With beta = 0 and no damping Mtilde is then diagonal, as in SEM3D.
 //};
 //
 //struct dynamic_params 

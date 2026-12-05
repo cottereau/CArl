@@ -392,7 +392,9 @@ namespace carl
     //std::cout << couplingMatrix_mediator_mediator.processor_id()<< std::endl;// Debug usage
     std::cout << mediator_addresses.dof_map.n_dofs() << std::endl;// Debug usage
     std::cout << mediator_addresses.dof_map.get_info() << std::endl;// Debug usage
-    mediator_addresses.dof_map.compute_sparsity(mesh_R_BIG);
+    // CArl-SSI: the sparsity of the mediator system is that of the mediator mesh,
+    // which is restricted A or restricted B depending on MediatorMesh
+    mediator_addresses.dof_map.compute_sparsity(mediator_addresses.mesh);
     couplingMatrix_mediator_mediator.attach_dof_map(mediator_addresses.dof_map);
     
     couplingMatrix_mediator_mediator.init();
@@ -437,8 +439,11 @@ namespace carl
       elem_BIG_idx = idx_pair.first;
       elem_micro_idx = idx_pair.second;
 
-      // TODO For now, we suppose that BIG contains the mediator. So ...
-      elem_mediator_idx = elem_restrict_BIG_idx;
+      // CArl-SSI: the mediator is one of the two restricted meshes (its file is
+      // read with allow_renumbering(false), so its element ids are those of
+      // the restriction).  Upstream assumed restricted BIG unconditionally.
+      elem_mediator_idx = m_bMediatorOnMicro ? elem_restrict_micro_idx
+                                             : elem_restrict_BIG_idx;
 
       const libMesh::Elem* elem_mediator =
           mediator_addresses.mesh.elem_ptr(elem_mediator_idx);
@@ -838,8 +843,11 @@ namespace carl
       elem_BIG_idx = idx_pair.first;
       elem_micro_idx = idx_pair.second;
 
-      // TODO For now, we suppose that BIG contains the mediator. So ...
-      elem_mediator_idx = elem_restrict_BIG_idx;
+      // CArl-SSI: the mediator is one of the two restricted meshes (its file is
+      // read with allow_renumbering(false), so its element ids are those of
+      // the restriction).  Upstream assumed restricted BIG unconditionally.
+      elem_mediator_idx = m_bMediatorOnMicro ? elem_restrict_micro_idx
+                                             : elem_restrict_BIG_idx;
 
       const libMesh::Elem* elem_mediator =
           mediator_addresses.mesh.elem_ptr(elem_mediator_idx);

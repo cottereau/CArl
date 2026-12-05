@@ -752,6 +752,47 @@ void carl::set_global_mediator_system_intersection_lists(
 	}
 };
 
+void carl::set_global_mediator_system_intersection_lists_mediator_B(
+		const libMesh::Parallel::Communicator& WorldComm,
+		const std::string& intersection_global_table_Filename,
+		const std::unordered_map<int,int>& equivalence_table_B_to_mediator,
+		const std::unordered_map<int,int>& equivalence_table_mediator_to_B,
+
+		std::unordered_multimap<int,int>& inter_mediator_A,
+		std::unordered_multimap<int,int>& inter_mediator_B)
+{
+	int nbOfIntersections = -1, nbOfInterElems = -1;
+	std::vector<int> temp_idxA, temp_idxB;
+
+	if(WorldComm.rank() == 0)
+	{
+		std::ifstream intersection_full_file(intersection_global_table_Filename);
+		intersection_full_file >> nbOfIntersections >> nbOfInterElems;
+		temp_idxA.resize(nbOfIntersections);
+		temp_idxB.resize(nbOfIntersections);
+		for(int iii = 0; iii < nbOfIntersections; ++iii)
+		{
+			intersection_full_file >> temp_idxA[iii] >> temp_idxB[iii];
+			intersection_full_file.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+		}
+	}
+	WorldComm.broadcast(nbOfIntersections);
+	temp_idxA.resize(nbOfIntersections);
+	temp_idxB.resize(nbOfIntersections);
+	WorldComm.broadcast(temp_idxA);
+	WorldComm.broadcast(temp_idxB);
+
+	inter_mediator_A.reserve(nbOfIntersections);
+	inter_mediator_B.reserve(equivalence_table_mediator_to_B.size());
+
+	for(int iii = 0; iii < nbOfIntersections; ++iii)
+		inter_mediator_A.emplace(std::make_pair(
+			equivalence_table_B_to_mediator.at(temp_idxB[iii]), temp_idxA[iii]));
+
+	for(unsigned int iii = 0; iii < equivalence_table_mediator_to_B.size(); ++iii)
+		inter_mediator_B.emplace(std::make_pair(iii, equivalence_table_mediator_to_B.at(iii)));
+};
+
 void carl::repartition_system_meshes(
 		const libMesh::Parallel::Communicator& WorldComm,
 		libMesh::Mesh& mesh_input,

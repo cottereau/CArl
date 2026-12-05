@@ -78,6 +78,8 @@ int main(int argc, char** argv) {
 
   // Getting parsing argument from all file
   get_input_params(field_parser, input_params);
+  set_mass_lumping(input_params.lumped_mass);   // CArl-SSI
+  if (input_params.lumped_mass) libMesh::out << "[CArl-SSI] lumped (diagonal) mass" << std::endl;
 
   // Check libMesh installation dimension
   const unsigned int dim = 3;
@@ -133,7 +135,7 @@ int main(int argc, char** argv) {
   equation_systems.init();
   
   // Set material parameter
-  set_homogeneous_physical_properties(equation_systems, input_params.physical_params_file);
+  set_physical_properties(equation_systems, input_params.physical_params_file);
   
   // Initial conditions 
   apply_initial(equation_systems,"Dynamic Elasticity",

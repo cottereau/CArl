@@ -18,6 +18,10 @@ void Update_SubM(libMesh::DenseSubMatrix<libMesh::Number>& SubM,
           double weight);
 
 
+/// CArl-SSI: switch row-sum lumping of the element mass on or off for the
+/// dynamic assemblers below (default off).
+void set_mass_lumping(bool lump);
+
 void Update_SubC(libMesh::DenseSubMatrix<libMesh::Number>& SubC,
   libMesh::DenseSubMatrix<libMesh::Number>& SubK,
   libMesh::DenseSubMatrix<libMesh::Number>& SubM,

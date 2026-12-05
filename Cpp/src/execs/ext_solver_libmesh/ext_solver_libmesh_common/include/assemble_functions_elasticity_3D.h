@@ -23,6 +23,9 @@ void set_homogeneous_physical_properties(libMesh::EquationSystems& es, std::stri
 /// Set the heterogeneous, isotropic physical properties from a file
 void set_heterogeneous_physical_properties(libMesh::EquationSystems& es, std::string& physicalParamsFile);
 
+/// Read either format (3 numbers = homogeneous, 1 integer = per-subdomain) - CArl-SSI
+void set_physical_properties(libMesh::EquationSystems& es, std::string& physicalParamsFile);
+
 /// Calculate lambda_1 from E and Mu
 libMesh::Real eval_lambda_1(libMesh::Real E, libMesh::Real mu);
 

@@ -55,6 +55,9 @@ struct feti_loop_dyn_params {
     // Newmark Parameter
    struct carl::NewmarkParams newmark_A;          ///< All newmark parameters of object A
    struct carl::NewmarkParams newmark_B;          ///< All newmark parameters of object B
+   carl::CouplingScheme coupling_scheme;          ///< GC (default) or PH (Prakash & Hjelmstad 2004)
+   bool bPHImbalance;                             ///< [PH] apply A's unbalanced free interface reaction S_j to B? *Default*: false
+   bool bPHLambda0;                               ///< [Time-PH] drive B's free sub-cycle with (1-j/m) C_B^T Lambda^0? *Default*: true
    double simulation_duration;                    ///< Simulation duration
    int inner_loop_times;                          ///< Inner loop times
    int outer_loop_times;                          ///< Outer loop times
