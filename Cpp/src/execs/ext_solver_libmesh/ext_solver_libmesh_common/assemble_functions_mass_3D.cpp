@@ -21,6 +21,17 @@ void set_mass_lumping(bool lump) { s_lump_mass = lump; }
 static bool s_quad_gll = false;
 void set_quadrature_gll(bool gll) { s_quad_gll = gll; }
 bool quadrature_gll() { return s_quad_gll; }
+// Point at which the Arlequin weight is looked up.  Gauss points are interior, so
+// they are used as is.  GLL points are element corners / faces, i.e. ON the faces
+// between mask cells of different alpha (band / soil), where the locator may pick
+// either cell; move them 1e-3 of the way to the element's vertex average so the
+// lookup is unambiguous (the libMesh locator accepts ~1e-6 outside an element) and
+// piecewise-constant alpha is exactly per element, as SEM3D's per-element density.
+libMesh::Point carl_alpha_point(const libMesh::Point& qp, const libMesh::Elem* elem)
+{
+  if (!s_quad_gll) return qp;
+  return qp + 1e-3 * (elem->vertex_average() - qp);
+}
 std::unique_ptr<libMesh::QBase> carl_build_qrule(unsigned int dim, const libMesh::FEType& fe_type)
 {
   if (s_quad_gll)
@@ -285,7 +296,7 @@ void assemble_dynamic_elasticity_with_weight(libMesh::EquationSystems& es,
     {
 
       perf_log.push("Element Mass/Stiffness","Matrix element calculations");
-      weight_alpha = weight_mask.get_alpha(qp_points[qp],system_type);
+      weight_alpha = weight_mask.get_alpha(carl_alpha_point(qp_points[qp], elem),system_type);
 
       // Internal tension
       Update_SubK_isotropic(Kuu, qp, 0, 0, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
@@ -585,7 +596,7 @@ void assemble_dynamic_elasticity_with_weight_and_traction(libMesh::EquationSyste
     {
 
       perf_log.push("Element Mass/Stiffness","Matrix element calculations");
-      weight_alpha = weight_mask.get_alpha(qp_points[qp],system_type);
+      weight_alpha = weight_mask.get_alpha(carl_alpha_point(qp_points[qp], elem),system_type);
 
       // Internal tension
       Update_SubK_isotropic(Kuu, qp, 0, 0, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
@@ -629,7 +640,7 @@ void assemble_dynamic_elasticity_with_weight_and_traction(libMesh::EquationSyste
         // Apply a traction
         for (unsigned int qp=0; qp<qface.n_points(); qp++)
         {
-          weight_alpha = weight_mask.get_alpha(qp_face_points[qp],system_type);
+          weight_alpha = weight_mask.get_alpha(carl_alpha_point(qp_face_points[qp], elem),system_type);
 
           if (mesh.get_boundary_info().has_boundary_id(elem, side, traction_boundary_id))
           { 
@@ -896,7 +907,7 @@ int traction_boundary_id, std::vector<double> traction_density, carl::NewmarkPar
     {
 
       perf_log.push("Element Mass/Stiffness","Matrix element calculations");
-      weight_alpha = weight_mask.get_alpha(qp_points[qp],system_type);
+      weight_alpha = weight_mask.get_alpha(carl_alpha_point(qp_points[qp], elem),system_type);
 
       // Internal tension
       Update_SubK_isotropic(Kuu, qp, 0, 0, dphi, n_components, n_u_dofs, JxW, localE, localMu, weight_alpha);
@@ -941,7 +952,7 @@ int traction_boundary_id, std::vector<double> traction_density, carl::NewmarkPar
         // Apply a traction
         for (unsigned int qp=0; qp<qface.n_points(); qp++)
         {
-          weight_alpha = weight_mask.get_alpha(qp_face_points[qp],system_type);
+          weight_alpha = weight_mask.get_alpha(carl_alpha_point(qp_face_points[qp], elem),system_type);
           if (mesh.get_boundary_info().has_boundary_id(elem, side, traction_boundary_id))
           { 
             for (unsigned int dof_iii=0; dof_iii<n_u_dofs; dof_iii++)
@@ -1341,7 +1352,7 @@ void assemble_matrices_dynamic_with_weight(  libMesh::EquationSystems& es,
     for (unsigned int qp=0; qp<qrule.n_points(); qp++)
     {
       perf_log.pop("Rigidity","Matrix element calculations");
-      weight_alpha = weight_mask.get_alpha(qp_points[qp],system_type);
+      weight_alpha = weight_mask.get_alpha(carl_alpha_point(qp_points[qp], elem),system_type);
 
       // Mass matrix
       Update_SubM(Muu, qp, phi, dim, n_u_dofs, n_u_dofs, JxW, localRho*weight_alpha);

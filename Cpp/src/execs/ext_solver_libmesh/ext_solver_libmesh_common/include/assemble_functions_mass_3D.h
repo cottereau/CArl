@@ -3,6 +3,7 @@
 
 #include <memory>
 #include "libmesh/fe_type.h"
+#include "libmesh/elem.h"
 #include "libmesh/quadrature_gauss.h"
 #include "libmesh/quadrature_gauss_lobatto.h"
 #include "common_header_ext_solver_libmesh.h"
@@ -30,6 +31,7 @@ void set_mass_lumping(bool lump);
 /// element order instead of the default Gauss rule; carl_build_qrule() builds it.
 void set_quadrature_gll(bool gll);
 bool quadrature_gll();
+libMesh::Point carl_alpha_point(const libMesh::Point& qp, const libMesh::Elem* elem);
 std::unique_ptr<libMesh::QBase> carl_build_qrule(unsigned int dim, const libMesh::FEType& fe_type);
 
 void Update_SubC(libMesh::DenseSubMatrix<libMesh::Number>& SubC,
