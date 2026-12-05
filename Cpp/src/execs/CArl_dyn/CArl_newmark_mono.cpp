@@ -17,6 +17,25 @@
  *       -steps 700 -every 10 -o <out dir>
  */
 #include "CArl_loop_dyn.h"
+#include <sys/stat.h>
+#include <cerrno>
+namespace {
+// mkdir -p without fork(): std::system() is unreliable inside MPI ranks (Cray MPICH)
+bool mkdir_p(const std::string& path)
+{
+  std::string cur;
+  for (size_t i = 0; i <= path.size(); ++i)
+  {
+    if (i == path.size() || (path[i] == '/' && i > 0))
+    {
+      cur = path.substr(0, i);
+      if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+    }
+  }
+  struct stat st;
+  return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+}
 #include <petscksp.h>
 #include <petsctime.h>
 
@@ -75,7 +94,7 @@ int main(int argc, char** argv)
   {
     std::cout << "[mono] dt = " << dt << " beta = " << beta << " gamma = " << gamma
               << " steps = " << nsteps << " every = " << every << " -> " << out << std::endl;
-    if (std::system(("mkdir -p " + out + "/results").c_str()) != 0) die("mkdir");
+    if (!mkdir_p(out + "/results")) die("cannot create " + out + "/results");
   }
   MPI_Barrier(g_comm);
 
