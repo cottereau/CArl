@@ -327,7 +327,6 @@ int main(int argc, char** argv)
   const int pM = num("OrderMediator", pB), nfiles = num("InterFiles", 1), qextra = num("QuadratureExtra", 0);
   const Real e = num("CouplingWidth", -1), kappa = num("CouplingRigidity", -1);
   require(e > 0 && kappa > 0 && pB >= 1 && pM >= 1 && (orderA == 1 || orderA == 2) && (geoB == 1 || geoB == 2), "bad parameters");
-  require(pM == pB, "OrderMediator != OrderB is not supported (mediator = B restricted)");
   const Real l2 = kappa / (e * e), h1 = kappa;
 
   // meshes: replicated, read exactly as CArl_build_intersections / CArl_assemble_coupling
@@ -339,7 +338,7 @@ int main(int argc, char** argv)
   if (rank == 0)
     std::cout << "[exact] A: " << A.n_elem() << " elements, LAGRANGE order " << orderA
               << " | B: " << B.n_elem() << " elements, geometry HEX" << (geoB == 1 ? 8 : 27) << ", GLL order " << pB
-              << " | l2 = " << l2 << ", h1 = " << h1 << std::endl;
+              << ", mediator GLL order " << pM << " | l2 = " << l2 << ", h1 = " << h1 << std::endl;
 
   // intersections: tets of every rank file, with (inter id, A elem, B elem)
   struct Tet { std::array<Point, 4> x; int a, b; };
@@ -368,7 +367,7 @@ int main(int argc, char** argv)
   if (rank == 0) std::cout << "[exact] intersections: " << tets.size() << " tets, " << bandB.size() << " mediator (band B) elements" << std::endl;
 
   // spaces (built identically on every rank)
-  Space SA, SB, SM; GLL gB(pB);
+  Space SA, SB, SM; GLL gB(pB), gM(pM);
   std::map<int, int> elA, elB, elM;               // mesh element id -> index in Space
   for (const auto& T : tets) if (!elA.count(T.a))
   {
@@ -376,7 +375,7 @@ int main(int argc, char** argv)
     for (unsigned n = 0; n < el->n_nodes(); ++n) ids.push_back(SA.add(el->point(n)));
     elA[T.a] = SA.nodes.size(); SA.nodes.push_back(ids);
   }
-  for (int b : bandB) { elM[b] = SM.nodes.size(); gB.nodes(B.elem_ptr(b), SM); }
+  for (int b : bandB) { elM[b] = SM.nodes.size(); gM.nodes(B.elem_ptr(b), SM); }
   for (const auto el : B.element_ptr_range()) { elB[el->id()] = SB.nodes.size(); gB.nodes(el, SB); }
   const int nM = 3 * SM.xyz.size(), nA = 3 * SA.xyz.size(), nB = 3 * SB.xyz.size();
   if (rank == 0) std::cout << "[exact] dofs: mediator " << nM << ", A (band elements) " << nA << ", B (all) " << nB << std::endl;
@@ -384,23 +383,24 @@ int main(int argc, char** argv)
   Sparse CA, CB, CM;
   Real vol_hex = 0, vol_tet = 0, worst_out = 0; long outside = 0, nqp = 0;
 
-  // C_B and C_M: whole mediator elements, tensor Gauss of order 2 pB + 2 + extra (exact if affine)
+  // C_B and C_M: whole mediator elements, tensor Gauss of order 2 max(pB, pM) + 2 + extra (exact if affine)
   {
-    libMesh::QGauss qr(3, libMesh::Order(2 * pB + 2 + qextra)); qr.init(libMesh::HEX8);
+    libMesh::QGauss qr(3, libMesh::Order(2 * std::max(pB, pM) + 2 + qextra)); qr.init(libMesh::HEX8);
     int k = 0;
     for (int b : bandB)
     {
       if (k++ % np != rank) continue;
       const libMesh::Elem* el = B.elem_ptr(b);
       std::vector<int> rm(SM.nodes[elM[b]]), cb(SB.nodes[elB[b]]);
-      std::vector<Basis> bb; Local LB, LM;
+      std::vector<Basis> bm, bb; Local LB, LM;
       LB.reset(rm.size(), cb.size()); LM.reset(rm.size(), rm.size());
       for (unsigned q = 0; q < qr.n_points(); ++q)
       {
         Point x; libMesh::RealTensor J; geo_map(el, qr.qp(q), x, J);
         const Real w = qr.w(q) * J.det(); vol_hex += w;
-        gB.eval(el, qr.qp(q), bb);
-        LB.add(bb, bb, w, l2, h1); LM.add(bb, bb, w, l2, h1);
+        gM.eval(el, qr.qp(q), bm);
+        if (pM == pB) bb = bm; else gB.eval(el, qr.qp(q), bb);
+        LB.add(bm, bb, w, l2, h1); LM.add(bm, bm, w, l2, h1);
       }
       LB.scatter(CB, rm, cb); LM.scatter(CM, rm, rm);
     }
@@ -432,7 +432,7 @@ int main(int argc, char** argv)
           ++outside;
           for (int a = 0; a < 3; ++a) worst_out = std::max(worst_out, std::max(std::abs(xa(a)), std::abs(xb(a))) - 1);
         }
-        gB.eval(eb, xb, bm); eval_lagrange(ea, xa, ba);
+        gM.eval(eb, xb, bm); eval_lagrange(ea, xa, ba);
         LA.add(bm, ba, w, l2, h1);
       }
       LA.scatter(CA, rm, ca);
