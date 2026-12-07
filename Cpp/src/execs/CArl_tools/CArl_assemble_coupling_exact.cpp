@@ -321,60 +321,149 @@ int main(int argc, char** argv)
   require(cl.search(2, "-i", "--inputfile"), "usage: CArl_assemble_coupling_exact -i params");
   fp.parse_input_file(cl.next(std::string()), "#", "\n", " \t\n");
   auto str = [&](const char* k) { require(fp.search(k), std::string("missing key ") + k); return fp.next(std::string()); };
+  auto stropt = [&](const char* k, const std::string& d) { return fp.search(k) ? fp.next(d) : d; };
   auto num = [&](const char* k, double d) { return fp.search(k) ? fp.next(d) : d; };
-  const std::string meshA = str("MeshA"), meshB = str("MeshB"), inter = str("InterBase"), out = str("OutputFolder");
-  const int orderA = num("OrderA", 1), geoB = num("GeometryB", 1), pB = num("OrderB", 1);
-  const int pM = num("OrderMediator", pB), nfiles = num("InterFiles", 1), qextra = num("QuadratureExtra", 0);
+  const std::string meshA = str("MeshA"), meshB = str("MeshB"), out = str("OutputFolder");
+  const std::string typeA = stropt("TypeA", "LAGRANGE");
+  const bool A_gll = (typeA == "GLL");
+  require(typeA == "LAGRANGE" || A_gll, "TypeA must be LAGRANGE or GLL");
+  const int nestedA = (int) num("NestedHexA", 0);
+  const std::string inter = nestedA ? stropt("InterBase", "") : str("InterBase");
+  const int orderA = (int) num("OrderA", 1), geoA = (int) num("GeometryA", 1);
+  const int geoB = (int) num("GeometryB", 1), pB = (int) num("OrderB", 1);
+  const int pM = (int) num("OrderMediator", pB), nfiles = (int) num("InterFiles", 1), qextra = (int) num("QuadratureExtra", 0);
   const Real e = num("CouplingWidth", -1), kappa = num("CouplingRigidity", -1);
-  require(e > 0 && kappa > 0 && pB >= 1 && pM >= 1 && (orderA == 1 || orderA == 2) && (geoB == 1 || geoB == 2), "bad parameters");
+  require(e > 0 && kappa > 0 && pB >= 1 && pM >= 1 && (geoA == 1 || geoA == 2) && (geoB == 1 || geoB == 2), "bad parameters");
+  require(A_gll ? (orderA >= 1) : (orderA == 1 || orderA == 2), "bad OrderA");
   const Real l2 = kappa / (e * e), h1 = kappa;
 
   // meshes: replicated, read exactly as CArl_build_intersections / CArl_assemble_coupling
   libMesh::ReplicatedMesh A(comm, 3), B(comm, 3);
   A.read(meshA); A.prepare_for_use();
   B.read(meshB); B.prepare_for_use();
-  if (orderA == 2) A.all_second_order(true);
+  if ((!A_gll && orderA == 2) || (A_gll && geoA == 2)) A.all_second_order(true);
   if (geoB == 2) B.all_second_order(true);
   if (rank == 0)
-    std::cout << "[exact] A: " << A.n_elem() << " elements, LAGRANGE order " << orderA
+    std::cout << "[exact] A: " << A.n_elem() << " elements, " << (A_gll ? "GLL" : "LAGRANGE") << " order " << orderA
+              << (nestedA ? " (NestedHexA=1)" : "")
               << " | B: " << B.n_elem() << " elements, geometry HEX" << (geoB == 1 ? 8 : 27) << ", GLL order " << pB
               << ", mediator GLL order " << pM << " | l2 = " << l2 << ", h1 = " << h1 << std::endl;
 
-  // intersections: tets of every rank file, with (inter id, A elem, B elem)
+  // intersections: either CArl tets (general) or direct nested A-hex inside B-hex pairs
   struct Tet { std::array<Point, 4> x; int a, b; };
   std::vector<Tet> tets;
+  std::vector<std::pair<int, int>> nested_pairs; // (ea_id, eb_id)
   std::set<int> bandB;
-  for (int f = 0; f < nfiles; ++f)
+  if (nestedA)
   {
-    const std::string base = inter + "_r_" + std::to_string(f) + "_n_" + std::to_string(nfiles);
-    libMesh::ReplicatedMesh I(comm, 3); I.allow_renumbering(false); I.read(base + ".e"); I.prepare_for_use();
-    std::ifstream t(base + "_inter_table.dat"); require(bool(t), "cannot open " + base + "_inter_table.dat");
-    int nI, nT, nP; t >> nI >> nT >> nP;
-    for (int i = 0; i < nI; ++i)
+    // Build uniform 3D spatial hash over B element bounding boxes
+    Point bmin(1e30, 1e30, 1e30), bmax(-1e30, -1e30, -1e30);
+    struct BBox { int id; Point lo, hi; };
+    std::vector<BBox> bbs;
+    bbs.reserve(B.n_elem());
+    for (const auto el : B.element_ptr_range())
     {
-      int id, ea, eb, n; t >> id >> ea >> eb >> n; require(bool(t), "truncated table " + base);
-      bandB.insert(eb);
-      for (int k = 0; k < n; ++k)
+      Point lo(1e30, 1e30, 1e30), hi(-1e30, -1e30, -1e30);
+      for (unsigned n = 0; n < el->n_nodes(); ++n)
       {
-        int tid; t >> tid;
-        const libMesh::Elem* el = I.elem_ptr(tid);
-        require(el->type() == libMesh::TET4, "intersection element is not a TET4");
-        Tet T; for (int v = 0; v < 4; ++v) T.x[v] = el->point(v);
-        T.a = ea; T.b = eb; tets.push_back(T);
+        const Point& P = el->point(n);
+        for (int d = 0; d < 3; ++d) { lo(d) = std::min(lo(d), P(d)); hi(d) = std::max(hi(d), P(d)); }
+      }
+      for (int d = 0; d < 3; ++d) { bmin(d) = std::min(bmin(d), lo(d)); bmax(d) = std::max(bmax(d), hi(d)); }
+      bbs.push_back({(int) el->id(), lo, hi});
+    }
+    const int NB = 32;
+    Point span = bmax - bmin;
+    for (int d = 0; d < 3; ++d) if (span(d) <= 0) span(d) = 1.0;
+    std::vector<std::vector<int>> grid(NB * NB * NB);
+    auto bidx = [&](Real v, int d) -> int {
+      int i = (int) std::floor((v - bmin(d)) / span(d) * NB);
+      return std::max(0, std::min(NB - 1, i));
+    };
+    for (std::size_t idx = 0; idx < bbs.size(); ++idx)
+    {
+      int i0 = bidx(bbs[idx].lo(0), 0), i1 = bidx(bbs[idx].hi(0), 0);
+      int j0 = bidx(bbs[idx].lo(1), 1), j1 = bidx(bbs[idx].hi(1), 1);
+      int k0 = bidx(bbs[idx].lo(2), 2), k1 = bidx(bbs[idx].hi(2), 2);
+      for (int k = k0; k <= k1; ++k)
+        for (int j = j0; j <= j1; ++j)
+          for (int i = i0; i <= i1; ++i)
+            grid[(k * NB + j) * NB + i].push_back((int) idx);
+    }
+    for (const auto ea : A.element_ptr_range())
+    {
+      const Point c = ea->vertex_average();
+      bool out_box = false;
+      for (int d = 0; d < 3; ++d) if (c(d) < bmin(d) - 1e-7 || c(d) > bmax(d) + 1e-7) out_box = true;
+      if (out_box) continue;
+      int gi = bidx(c(0), 0), gj = bidx(c(1), 1), gk = bidx(c(2), 2);
+      int match_b = -1;
+      for (int bi : grid[(gk * NB + gj) * NB + gi])
+      {
+        const BBox& bb = bbs[bi];
+        if (c(0) < bb.lo(0) - 1e-7 || c(0) > bb.hi(0) + 1e-7 ||
+            c(1) < bb.lo(1) - 1e-7 || c(1) > bb.hi(1) + 1e-7 ||
+            c(2) < bb.lo(2) - 1e-7 || c(2) > bb.hi(2) + 1e-7) continue;
+        const libMesh::Elem* eb = B.elem_ptr(bb.id);
+        Point xb;
+        if (inverse(eb, c, xb, 1e-8)) { match_b = bb.id; break; }
+      }
+      if (match_b < 0) continue; // A element is outside B (e.g. inside F core hole)
+      const libMesh::Elem* eb = B.elem_ptr(match_b);
+      for (unsigned v = 0; v < ea->n_vertices(); ++v)
+      {
+        Point xb;
+        require(inverse(eb, ea->point(v), xb, 1e-6),
+                "NestedHexA=1: A element straddles a B element boundary; use NestedHexA=0 with InterBase");
+      }
+      nested_pairs.push_back({(int) ea->id(), match_b});
+      bandB.insert(match_b);
+    }
+    if (rank == 0)
+      std::cout << "[exact] nested hexes: " << nested_pairs.size() << " A elements in "
+                << bandB.size() << " mediator (band B) elements" << std::endl;
+  }
+  else
+  {
+    for (int f = 0; f < nfiles; ++f)
+    {
+      const std::string base = inter + "_r_" + std::to_string(f) + "_n_" + std::to_string(nfiles);
+      libMesh::ReplicatedMesh I(comm, 3); I.allow_renumbering(false); I.read(base + ".e"); I.prepare_for_use();
+      std::ifstream t(base + "_inter_table.dat"); require(bool(t), "cannot open " + base + "_inter_table.dat");
+      int nI, nT, nP; t >> nI >> nT >> nP;
+      for (int i = 0; i < nI; ++i)
+      {
+        int id, ea, eb, n; t >> id >> ea >> eb >> n; require(bool(t), "truncated table " + base);
+        bandB.insert(eb);
+        for (int k = 0; k < n; ++k)
+        {
+          int tid; t >> tid;
+          const libMesh::Elem* el = I.elem_ptr(tid);
+          require(el->type() == libMesh::TET4, "intersection element is not a TET4");
+          Tet T; for (int v = 0; v < 4; ++v) T.x[v] = el->point(v);
+          T.a = ea; T.b = eb; tets.push_back(T);
+        }
       }
     }
+    if (rank == 0) std::cout << "[exact] intersections: " << tets.size() << " tets, " << bandB.size() << " mediator (band B) elements" << std::endl;
   }
-  if (rank == 0) std::cout << "[exact] intersections: " << tets.size() << " tets, " << bandB.size() << " mediator (band B) elements" << std::endl;
 
   // spaces (built identically on every rank)
-  Space SA, SB, SM; GLL gB(pB), gM(pM);
+  Space SA, SB, SM; GLL gA(orderA), gB(pB), gM(pM);
   std::map<int, int> elA, elB, elM;               // mesh element id -> index in Space
-  for (const auto& T : tets) if (!elA.count(T.a))
-  {
-    const libMesh::Elem* el = A.elem_ptr(T.a); std::vector<int> ids;
-    for (unsigned n = 0; n < el->n_nodes(); ++n) ids.push_back(SA.add(el->point(n)));
-    elA[T.a] = SA.nodes.size(); SA.nodes.push_back(ids);
-  }
+  auto register_A = [&](int ea_id) {
+    if (elA.count(ea_id)) return;
+    const libMesh::Elem* el = A.elem_ptr(ea_id);
+    if (A_gll) { elA[ea_id] = SA.nodes.size(); gA.nodes(el, SA); }
+    else
+    {
+      std::vector<int> ids;
+      for (unsigned n = 0; n < el->n_nodes(); ++n) ids.push_back(SA.add(el->point(n)));
+      elA[ea_id] = SA.nodes.size(); SA.nodes.push_back(ids);
+    }
+  };
+  if (nestedA) { for (const auto& pr : nested_pairs) register_A(pr.first); }
+  else         { for (const auto& T : tets) register_A(T.a); }
   for (int b : bandB) { elM[b] = SM.nodes.size(); gM.nodes(B.elem_ptr(b), SM); }
   for (const auto el : B.element_ptr_range()) { elB[el->id()] = SB.nodes.size(); gB.nodes(el, SB); }
   const int nM = 3 * SM.xyz.size(), nA = 3 * SA.xyz.size(), nB = 3 * SB.xyz.size();
@@ -405,7 +494,41 @@ int main(int argc, char** argv)
       LB.scatter(CB, rm, cb); LM.scatter(CM, rm, rm);
     }
   }
-  // C_A: CArl's tets, total degree 3 (pM + orderA) Gauss rule (exact for affine elements)
+  // C_A: either nested-hex tensor Gauss (exact on affine sub-hexes) or CArl's tets
+  if (nestedA)
+  {
+    const int deg = pM + orderA + 2 + qextra;
+    libMesh::QGauss qr(3, libMesh::Order(deg)); qr.init(libMesh::HEX8);
+    std::vector<Basis> bm, ba; Local LA;
+    for (std::size_t idx = 0; idx < nested_pairs.size(); ++idx)
+    {
+      if ((int)(idx % np) != rank) continue;
+      const libMesh::Elem* ea = A.elem_ptr(nested_pairs[idx].first);
+      const libMesh::Elem* eb = B.elem_ptr(nested_pairs[idx].second);
+      const std::vector<int>& rm = SM.nodes[elM[nested_pairs[idx].second]];
+      const std::vector<int>& ca = SA.nodes[elA[nested_pairs[idx].first]];
+      LA.reset(rm.size(), ca.size());
+      for (unsigned q = 0; q < qr.n_points(); ++q, ++nqp)
+      {
+        const Point& xa = qr.qp(q);
+        Point x; libMesh::RealTensor Ja; geo_map(ea, xa, x, Ja);
+        const Real w = qr.w(q) * std::abs(Ja.det());
+        vol_tet += w;
+        Point xb;
+        bool inb = inverse(eb, x, xb, 1e-8);
+        if (!inb)
+        {
+          ++outside;
+          for (int a = 0; a < 3; ++a) worst_out = std::max(worst_out, std::abs(xb(a)) - 1);
+        }
+        gM.eval(eb, xb, bm);
+        if (A_gll) gA.eval(ea, xa, ba); else eval_lagrange(ea, xa, ba);
+        LA.add(bm, ba, w, l2, h1);
+      }
+      LA.scatter(CA, rm, ca);
+    }
+  }
+  else
   {
     const int deg = 3 * (pM + orderA) + qextra;
     libMesh::QGauss qr(3, libMesh::Order(deg)); qr.init(libMesh::TET4);
@@ -432,7 +555,8 @@ int main(int argc, char** argv)
           ++outside;
           for (int a = 0; a < 3; ++a) worst_out = std::max(worst_out, std::max(std::abs(xa(a)), std::abs(xb(a))) - 1);
         }
-        gM.eval(eb, xb, bm); eval_lagrange(ea, xa, ba);
+        gM.eval(eb, xb, bm);
+        if (A_gll) gA.eval(ea, xa, ba); else eval_lagrange(ea, xa, ba);
         LA.add(bm, ba, w, l2, h1);
       }
       LA.scatter(CA, rm, ca);
@@ -442,19 +566,31 @@ int main(int argc, char** argv)
   reduce(CA, comm); reduce(CB, comm); reduce(CM, comm);
   if (rank == 0)
   {
-    std::cout << std::setprecision(15) << "[exact] volume: mediator elements " << vol_hex << ", intersection tets " << vol_tet
+    std::cout << std::setprecision(15) << "[exact] volume: mediator elements " << vol_hex << ", A integration " << vol_tet
               << " (rel. diff " << std::abs(vol_hex - vol_tet) / vol_hex << ")" << std::endl;
     std::cout << "[exact] C_A quadrature points: " << nqp << ", outside a parent element: " << outside
               << " (worst excess " << worst_out << ")" << std::endl;
-    // partition of unity: C u for u = constant per component must agree
+    // partition of unity (deg 0) and linear field reproduction (deg 1)
     std::vector<Real> sA(nM, 0), sB(nM, 0), sM(nM, 0);
-    for (auto& x : CA) sA[x.first.first] += x.second;
-    for (auto& x : CB) sB[x.first.first] += x.second;
-    for (auto& x : CM) sM[x.first.first] += x.second;
-    Real dA = 0, dB = 0, n = 0;
-    for (int i = 0; i < nM; ++i) { dA += std::pow(sA[i] - sM[i], 2); dB += std::pow(sB[i] - sM[i], 2); n += sM[i] * sM[i]; }
+    std::vector<Real> lA(nM, 0), lB(nM, 0), lM(nM, 0);
+    auto lin_val = [](const Point& P, int c) {
+      return (c == 0) ? (0.3 * P(0) - 0.7 * P(1) + 0.2 * P(2))
+           : (c == 1) ? (-0.4 * P(0) + 0.5 * P(1) + 0.6 * P(2))
+                      : (0.8 * P(0) + 0.1 * P(1) - 0.9 * P(2));
+    };
+    for (auto& x : CA) { sA[x.first.first] += x.second; lA[x.first.first] += x.second * lin_val(SA.xyz[x.first.second / 3], x.first.second % 3); }
+    for (auto& x : CB) { sB[x.first.first] += x.second; lB[x.first.first] += x.second * lin_val(SB.xyz[x.first.second / 3], x.first.second % 3); }
+    for (auto& x : CM) { sM[x.first.first] += x.second; lM[x.first.first] += x.second * lin_val(SM.xyz[x.first.second / 3], x.first.second % 3); }
+    Real dA = 0, dB = 0, n = 0, dlA = 0, dlB = 0, nl = 0;
+    for (int i = 0; i < nM; ++i)
+    {
+      dA += std::pow(sA[i] - sM[i], 2); dB += std::pow(sB[i] - sM[i], 2); n += sM[i] * sM[i];
+      dlA += std::pow(lA[i] - lM[i], 2); dlB += std::pow(lB[i] - lM[i], 2); nl += lM[i] * lM[i];
+    }
     std::cout << "[exact] constant field: ||C_A 1 - C_M 1|| / ||C_M 1|| = " << std::sqrt(dA / n)
               << " ; ||C_B 1 - C_M 1|| / . = " << std::sqrt(dB / n) << std::endl;
+    std::cout << "[exact] linear field:   ||C_A x - C_M x|| / ||C_M x|| = " << std::sqrt(dlA / std::max(nl, 1e-30))
+              << " ; ||C_B x - C_M x|| / . = " << std::sqrt(dlB / std::max(nl, 1e-30)) << std::endl;
     struct stat st; require(stat(out.c_str(), &st) == 0 && S_ISDIR(st.st_mode), "OutputFolder must exist");
     save(CA, nM, nA, out + "/coupling_matrix_macro.petscmat");
     save(CB, nM, nB, out + "/coupling_matrix_micro.petscmat");
