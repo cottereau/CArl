@@ -333,16 +333,27 @@ struct Sem3DB
     VecScatterEnd(scat0, vseq, y, INSERT_VALUES, SCATTER_REVERSE);
   }
 
-  void free_step(int n, Vec y_free)
+  void free_start(int n)
   {
     if (g_rank == 0)
     {
       int32_t cmd = 1, step_n = (int32_t) n;
       MPI_Send(&cmd, 1, MPI_INT, 0, 200, inter);
       MPI_Send(&step_n, 1, MPI_INT, 0, 201, inter);
-      MPI_Recv(buf.data(), (int) L, MPI_DOUBLE, 0, 202, inter, MPI_STATUS_IGNORE);
     }
+  }
+
+  void free_wait(Vec y_free)
+  {
+    if (g_rank == 0)
+      MPI_Recv(buf.data(), (int) L, MPI_DOUBLE, 0, 202, inter, MPI_STATUS_IGNORE);
     scatter_from_buf(y_free);
+  }
+
+  void free_step(int n, Vec y_free)
+  {
+    free_start(n);
+    free_wait(y_free);
   }
 
   void apply(Vec p, Vec y)
@@ -358,7 +369,7 @@ struct Sem3DB
     scatter_from_buf(y);
   }
 
-  void correct(Vec lam, Vec y_corr, double stats[6])
+  void correct_start(Vec lam)
   {
     gather_to_buf(lam);
     if (g_rank == 0)
@@ -366,10 +377,23 @@ struct Sem3DB
       int32_t cmd = 3;
       MPI_Send(&cmd, 1, MPI_INT, 0, 200, inter);
       MPI_Send(buf.data(), (int) L, MPI_DOUBLE, 0, 205, inter);
+    }
+  }
+
+  void correct_wait(Vec y_corr, double stats[6])
+  {
+    if (g_rank == 0)
+    {
       MPI_Recv(buf.data(), (int) L, MPI_DOUBLE, 0, 206, inter, MPI_STATUS_IGNORE);
       MPI_Recv(stats, 6, MPI_DOUBLE, 0, 207, inter, MPI_STATUS_IGNORE);
     }
     scatter_from_buf(y_corr);
+  }
+
+  void correct(Vec lam, Vec y_corr, double stats[6])
+  {
+    correct_start(lam);
+    correct_wait(y_corr, stats);
   }
 
   void stop()
@@ -397,6 +421,7 @@ struct HCtx
   double sclA;       // gamma_A dT
   BLocal* B = NULL;  // halo B (libMesh mode)
   Sem3DB* semB = NULL; // MPMD SEM3D (sem3d mode)
+  Mat HB = NULL;     // optional precomputed H_B (MATMPIDENSE or MATMPIAIJ)
   Vec yB;            // L work
   long n_apply = 0;
 };
@@ -410,8 +435,10 @@ PetscErrorCode H_mult(Mat H, Vec p, Vec y)
   KSPSolve(c->kspA, c->tA, c->sA);
   MatMult(c->CA, c->sA, y);
   VecScale(y, c->sclA);
-  // B: C_B R_B C_B^T p   (m explicit steps on the halo, libMesh or SEM3D)
-  if (c->semB)
+  // B: precomputed H_B (dense or sparse AIJ) OR live halo APPLY
+  if (c->HB)
+    MatMult(c->HB, p, c->yB);
+  else if (c->semB)
     c->semB->apply(p, c->yB);
   else
   {
@@ -424,20 +451,187 @@ PetscErrorCode H_mult(Mat H, Vec p, Vec y)
   return 0;
 }
 
+// Load precomputed H_B: accepts either self-describing HB_MAGIC binary (distributed
+// row-wise into MATMPIDENSE, strict header check) OR standard PETSc .petscmat
+// (MATMPIAIJ sparse or MATMPIDENSE via MatLoad).
+Mat load_hb_matrix(const std::string& path, Vec proto_L, PetscInt L_exp, int m_exp, double dt_exp)
+{
+  constexpr int32_t HB_MAGIC = 20260502;
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) die("cannot open -ph_hb_file: " + path);
+  int32_t magic = 0;
+  if (std::fread(&magic, sizeof(int32_t), 1, f) != 1) die("truncated -ph_hb_file: " + path);
+
+  if (magic == HB_MAGIC)
+  {
+    int32_t hdr_i[7] = {0};
+    double hdr_d[2] = {0.0, 0.0};
+    if (std::fread(hdr_i, sizeof(int32_t), 7, f) != 7 || std::fread(hdr_d, sizeof(double), 2, f) != 2)
+      die("truncated HB_MAGIC header: " + path);
+    const int32_t L_f = hdr_i[0], m_f = hdr_i[1], ngll_f = hdr_i[2], nprocs_f = hdr_i[3];
+    const int32_t nband_f = hdr_i[4], c0_f = hdr_i[5], c1_f = hdr_i[6];
+    const double dt_f = hdr_d[0], cb_chk = hdr_d[1];
+    if ((PetscInt) L_f != L_exp) die("hb_file L (" + std::to_string(L_f) + ") != " + std::to_string(L_exp));
+    if (m_f != m_exp) die("hb_file m (" + std::to_string(m_f) + ") != " + std::to_string(m_exp));
+    if (c0_f != 1 || c1_f != L_f) die("hb_file is a partial chunk (" + std::to_string(c0_f) + ".." + std::to_string(c1_f) + "), merge first");
+    if (std::abs(dt_f - dt_exp) > 1e-12 * dt_exp) die("hb_file dt mismatch");
+
+    PetscInt r0, r1, m_loc;
+    VecGetOwnershipRange(proto_L, &r0, &r1);
+    m_loc = r1 - r0;
+    Mat HB;
+    MatCreateDense(g_comm, m_loc, m_loc, L_exp, L_exp, NULL, &HB);
+    PetscScalar* arr;
+    MatDenseGetArrayWrite(HB, &arr);
+    const long long byte_off = 48LL + (long long) r0 * (long long) L_exp * (long long) sizeof(double);
+    if (::fseeko(f, (off_t) byte_off, SEEK_SET) != 0) die("fseeko failed on " + path);
+    std::vector<double> row((size_t) L_exp);
+    for (PetscInt i = 0; i < m_loc; ++i)
+    {
+      if (std::fread(row.data(), sizeof(double), (size_t) L_exp, f) != (size_t) L_exp)
+        die("truncated HB data in " + path);
+      for (PetscInt j = 0; j < L_exp; ++j) arr[j * m_loc + i] = row[(size_t) j];
+    }
+    MatDenseRestoreArrayWrite(HB, &arr);
+    MatAssemblyBegin(HB, MAT_FINAL_ASSEMBLY);
+    MatAssemblyEnd(HB, MAT_FINAL_ASSEMBLY);
+    std::fclose(f);
+    if (g_rank == 0)
+      std::cout << "  [H_B] loaded HB_MAGIC dense " << L_f << " x " << L_f
+                << " (m=" << m_f << ", ngll=" << ngll_f << ", dt=" << dt_f
+                << ", sem_ranks=" << nprocs_f << ", nband=" << nband_f
+                << ", cb_chk=" << cb_chk << ") from " << path << std::endl;
+    return HB;
+  }
+  std::fclose(f);
+
+  // Generic PETSc binary matrix (.petscmat: MATMPIAIJ sparse OR MATMPIDENSE)
+  PetscViewer viewer;
+  PetscViewerBinaryOpen(g_comm, path.c_str(), FILE_MODE_READ, &viewer);
+  Mat HB;
+  MatCreate(g_comm, &HB);
+  MatLoad(HB, viewer);
+  PetscViewerDestroy(&viewer);
+  PetscInt rm, rn;
+  MatGetSize(HB, &rm, &rn);
+  if (rm != L_exp || rn != L_exp)
+    die("petscmat H_B shape (" + std::to_string(rm) + " x " + std::to_string(rn) + ") != L x L");
+  MatType mtype;
+  MatGetType(HB, &mtype);
+  if (g_rank == 0)
+    std::cout << "  [H_B] loaded PETSc " << mtype << " " << rm << " x " << rn << " from " << path << std::endl;
+  return HB;
+}
+
+// Compute exact dense H_A^(0) = sclA * C_A * Mtilde_A^{-1} * C_A^T via blocked KSPMatSolve
+Mat compute_exact_HA0_dense(Mat CA, KSP kspA, double sclA, Vec proto_L)
+{
+  PetscInt L, nA, r0, r1, m_loc, nA_loc;
+  MatGetSize(CA, &L, &nA);
+  VecGetOwnershipRange(proto_L, &r0, &r1);
+  m_loc = r1 - r0;
+  MatGetLocalSize(CA, NULL, &nA_loc);
+
+  Mat CAT;
+  MatTranspose(CA, MAT_INITIAL_MATRIX, &CAT); // nA x L
+
+  Mat HA0;
+  MatCreateDense(g_comm, m_loc, m_loc, L, L, NULL, &HA0);
+  PetscScalar* ha_arr;
+  PetscInt lda_h = 0;
+  MatDenseGetArrayWrite(HA0, &ha_arr);
+  MatDenseGetLDA(HA0, &lda_h);
+
+  PetscInt a0, a1;
+  MatGetOwnershipRange(CAT, &a0, &a1);
+  IS rows_is;
+  ISCreateStride(g_comm, a1 - a0, a0, 1, &rows_is);
+  PetscMPIInt comm_size = 1;
+  MPI_Comm_size(g_comm, &comm_size);
+
+  const PetscInt blk = 128;
+  PetscLogDouble t0, t1;
+  PetscTime(&t0);
+  for (PetscInt j0 = 0; j0 < L; j0 += blk)
+  {
+    const PetscInt nb = std::min(blk, L - j0);
+    // Partition [j0, j0+nb) across ranks so global IS length is nb (NOT comm_size * nb!)
+    const PetscInt base = nb / comm_size, rem = nb % comm_size;
+    const PetscInt loc_n = base + (g_rank < rem ? 1 : 0);
+    const PetscInt loc_first = j0 + g_rank * base + std::min<PetscInt>(g_rank, rem);
+    IS cols_is;
+    ISCreateStride(g_comm, loc_n, loc_first, 1, &cols_is);
+
+    Mat CAT_sub, B_den, X_den, Y_den;
+    MatCreateSubMatrix(CAT, rows_is, cols_is, MAT_INITIAL_MATRIX, &CAT_sub);
+    MatConvert(CAT_sub, MATMPIDENSE, MAT_INITIAL_MATRIX, &B_den);
+    MatDuplicate(B_den, MAT_DO_NOT_COPY_VALUES, &X_den);
+    KSPMatSolve(kspA, B_den, X_den);
+    MatMatMult(CA, X_den, MAT_INITIAL_MATRIX, PETSC_DETERMINE, &Y_den);
+    MatScale(Y_den, sclA);
+
+    PetscInt ym = 0, yn = 0, y_mloc = 0, lda_y = 0;
+    MatGetSize(Y_den, &ym, &yn);
+    MatGetLocalSize(Y_den, &y_mloc, NULL);
+    if (yn != nb || y_mloc != m_loc)
+      die("compute_exact_HA0_dense: Y_den layout mismatch");
+    const PetscScalar* y_arr;
+    MatDenseGetArrayRead(Y_den, &y_arr);
+    MatDenseGetLDA(Y_den, &lda_y);
+    for (PetscInt c = 0; c < nb; ++c)
+      for (PetscInt i = 0; i < m_loc; ++i)
+        ha_arr[(j0 + c) * lda_h + i] = y_arr[c * lda_y + i];
+    MatDenseRestoreArrayRead(Y_den, &y_arr);
+
+    MatDestroy(&Y_den); MatDestroy(&X_den); MatDestroy(&B_den);
+    MatDestroy(&CAT_sub); ISDestroy(&cols_is);
+    if (g_rank == 0 && (((j0 / blk + 1) % 10 == 0) || j0 + nb == L))
+    {
+      PetscTime(&t1);
+      std::cout << "  [P0] H_A^(0) progress: " << (j0 + nb) << "/" << L
+                << " cols (" << (t1 - t0) << " s)" << std::endl;
+    }
+  }
+  ISDestroy(&rows_is);
+  MatDenseRestoreArrayWrite(HA0, &ha_arr);
+  MatAssemblyBegin(HA0, MAT_FINAL_ASSEMBLY);
+  MatAssemblyEnd(HA0, MAT_FINAL_ASSEMBLY);
+  MatDestroy(&CAT);
+  PetscTime(&t1);
+  if (g_rank == 0)
+    std::cout << "  [P0] assembled exact H_A^(0) (" << L << " x " << L << ") via blocked KSPMatSolve in "
+              << (t1 - t0) << " s" << std::endl;
+  return HA0;
+}
+
 // ------------------------------------------------------- preconditioner
 struct PCtx
 {
-  int mode = 0;      // 0 none, 1 jacobi, 2 sparse
+  int mode = 0;      // 0 none, 1 jacobi, 2 sparse/dense KSP
   Mat P = NULL;
   KSP kspP = NULL;
   Vec dinv = NULL;
+  Vec sx = NULL, sy = NULL;
+  VecScatter sc_to_p = NULL, sc_from_p = NULL;
 };
 
 PetscErrorCode P_apply(PC pc, Vec x, Vec y)
 {
   PCtx* c;
   PCShellGetContext(pc, &c);
-  if (c->mode == 2) KSPSolve(c->kspP, x, y);
+  if (c->mode == 2)
+  {
+    if (c->sc_to_p)
+    {
+      VecScatterBegin(c->sc_to_p, x, c->sx, INSERT_VALUES, SCATTER_FORWARD);
+      VecScatterEnd(c->sc_to_p, x, c->sx, INSERT_VALUES, SCATTER_FORWARD);
+      KSPSolve(c->kspP, c->sx, c->sy);
+      VecScatterBegin(c->sc_from_p, c->sy, y, INSERT_VALUES, SCATTER_FORWARD);
+      VecScatterEnd(c->sc_from_p, c->sy, y, INSERT_VALUES, SCATTER_FORWARD);
+    }
+    else
+      KSPSolve(c->kspP, x, y);
+  }
   else if (c->mode == 1) VecPointwiseMult(y, c->dinv, x);
   else VecCopy(x, y);
   return 0;
@@ -505,8 +699,8 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   PetscReal rtol = 1e-11, recycle_tol = 1e-10;
   PetscBool use_halo = PETSC_TRUE, check_halo = PETSC_TRUE;
   char pcmode[32] = "sparse", pcA[32] = "diag", dense_path[PETSC_MAX_PATH_LEN] = "";
-  char cb_band_path[PETSC_MAX_PATH_LEN] = "";
-  PetscBool has_dense = PETSC_FALSE, has_cb_band = PETSC_FALSE;
+  char cb_band_path[PETSC_MAX_PATH_LEN] = "", hb_path[PETSC_MAX_PATH_LEN] = "";
+  PetscBool has_dense = PETSC_FALSE, has_cb_band = PETSC_FALSE, has_hb = PETSC_FALSE;
   PetscOptionsGetInt(NULL, NULL, "-ph_steps", &nsteps, NULL);
   PetscOptionsGetInt(NULL, NULL, "-ph_recycle", &recycle_max, NULL);
   PetscOptionsGetReal(NULL, NULL, "-ph_rtol", &rtol, NULL);
@@ -517,6 +711,7 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   PetscOptionsGetString(NULL, NULL, "-ph_pc_A", pcA, sizeof(pcA), NULL);
   PetscOptionsGetString(NULL, NULL, "-ph_check_dense", dense_path, sizeof(dense_path), &has_dense);
   PetscOptionsGetString(NULL, NULL, "-ph_cb_band", cb_band_path, sizeof(cb_band_path), &has_cb_band);
+  PetscOptionsGetString(NULL, NULL, "-ph_hb_file", hb_path, sizeof(hb_path), &has_hb);
 
   if (g_rank == 0)
   {
@@ -689,6 +884,39 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     hc.B = &Bh;
   }
 
+  // ------------------------------------------- optional precomputed H_B
+  if (has_hb)
+  {
+    hc.HB = load_hb_matrix(std::string(hb_path), hc.yB, L, m, nmB.deltat);
+    // Live-APPLY exactness verification on 2 random vectors (never trust blindly!)
+    Vec pchk, y_pre, y_live;
+    VecDuplicate(hc.yB, &pchk); VecDuplicate(pchk, &y_pre); VecDuplicate(pchk, &y_live);
+    PetscRandom rnd;
+    PetscRandomCreate(g_comm, &rnd);
+    PetscRandomSetSeed(rnd, 20261207);
+    PetscRandomSeed(rnd);
+    for (int iv = 0; iv < 2; ++iv)
+    {
+      VecSetRandom(pchk, rnd);
+      MatMult(hc.HB, pchk, y_pre);
+      if (hc.semB)
+        hc.semB->apply(pchk, y_live);
+      else
+      {
+        MatMultTranspose(hc.B->C, pchk, hc.B->f);
+        hc.B->ramp_from_rest(hc.B->f);
+        MatMult(hc.B->C, hc.B->v, y_live);
+      }
+      const double err = rel(y_pre, y_live);
+      if (g_rank == 0)
+        std::cout << "  check precomputed H_B vec " << (iv + 1)
+                  << ": ||H_B_pre p - H_B_live p|| / ||H_B_live p|| = " << err << std::endl;
+      if (err > 1e-11) die("precomputed H_B failed live-APPLY exactness check!");
+    }
+    PetscRandomDestroy(&rnd);
+    VecDestroy(&pchk); VecDestroy(&y_pre); VecDestroy(&y_live);
+  }
+
   // ------------------------------------------------------- H shell
   Mat H;
   {
@@ -754,9 +982,76 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   PCtx pctx;
   {
     std::string pm(pcmode);
-    pctx.mode = (pm == "sparse") ? 2 : (pm == "jacobi") ? 1 : (pm == "none") ? 0 : -1;
-    if (pctx.mode < 0) die("-ph_pc must be sparse, jacobi or none");
-    if (pctx.mode > 0)
+    pctx.mode = (pm == "exact_p0") ? 3 : (pm == "sparse") ? 2 : (pm == "jacobi") ? 1 : (pm == "none") ? 0 : -1;
+    if (pctx.mode < 0) die("-ph_pc must be exact_p0, sparse, jacobi or none");
+    if (pctx.mode == 3)
+    {
+      if (!hc.HB) die("-ph_pc exact_p0 requires -ph_hb_file <hb>");
+      Mat HA0 = compute_exact_HA0_dense(CA, kspA, nmA.gamma * nmA.deltat, hc.yB);
+      Mat HB_den = NULL;
+      PetscBool is_den = PETSC_FALSE;
+      PetscObjectTypeCompareAny((PetscObject) hc.HB, &is_den, MATMPIDENSE, MATSEQDENSE, "");
+      if (is_den)
+      {
+        MatAXPY(HA0, 1.0, hc.HB, SAME_NONZERO_PATTERN);
+      }
+      else
+      {
+        MatConvert(hc.HB, MATMPIDENSE, MAT_INITIAL_MATRIX, &HB_den);
+        MatAXPY(HA0, 1.0, HB_den, SAME_NONZERO_PATTERN);
+        MatDestroy(&HB_den);
+      }
+      // Explicit symmetry check: NEVER symmetrize silently
+      Mat P0T, P0_diff;
+      MatTranspose(HA0, MAT_INITIAL_MATRIX, &P0T);
+      MatDuplicate(HA0, MAT_COPY_VALUES, &P0_diff);
+      MatAXPY(P0_diff, -1.0, P0T, SAME_NONZERO_PATTERN);
+      PetscReal nP0, nDiff;
+      MatNorm(HA0, NORM_FROBENIUS, &nP0);
+      MatNorm(P0_diff, NORM_FROBENIUS, &nDiff);
+      const double asym = nDiff / std::max((double) nP0, 1e-300);
+      if (g_rank == 0)
+        std::cout << "  [P0] exact P0 = H_A^(0) + H_B: ||P0 - P0^T||_F / ||P0||_F = " << asym << std::endl;
+      if (asym > 1e-11) die("P0 = H_A^(0) + H_B symmetry check failed!");
+      MatAXPY(HA0, 1.0, P0T, SAME_NONZERO_PATTERN);
+      MatScale(HA0, 0.5);
+      MatDestroy(&P0T); MatDestroy(&P0_diff);
+
+      PetscLogDouble tf0, tf1;
+      PetscTime(&tf0);
+      MatConvert(HA0, MATSCALAPACK, MAT_INITIAL_MATRIX, &pctx.P);
+      MatDestroy(&HA0);
+      KSPCreate(g_comm, &pctx.kspP);
+      KSPSetOptionsPrefix(pctx.kspP, "php_");
+      KSPSetOperators(pctx.kspP, pctx.P, pctx.P);
+      KSPSetType(pctx.kspP, KSPPREONLY);
+      PC pc;
+      KSPGetPC(pctx.kspP, &pc);
+      PCSetType(pc, PCCHOLESKY);
+      PCFactorSetMatSolverType(pc, MATSOLVERSCALAPACK);
+      KSPSetFromOptions(pctx.kspP);
+      KSPSetUp(pctx.kspP);
+      PetscTime(&tf1);
+      // Bridge PETSc 1D vector layout (hc.yB) <-> ScaLAPACK 2D block-cyclic layout (pctx.P)
+      MatCreateVecs(pctx.P, &pctx.sy, &pctx.sx);
+      {
+        PetscInt p0, p1, q0, q1;
+        IS is_p, is_q;
+        VecGetOwnershipRange(hc.yB, &p0, &p1);
+        ISCreateStride(g_comm, p1 - p0, p0, 1, &is_p);
+        VecScatterCreate(hc.yB, is_p, pctx.sx, is_p, &pctx.sc_to_p);
+        ISDestroy(&is_p);
+        VecGetOwnershipRange(pctx.sy, &q0, &q1);
+        ISCreateStride(g_comm, q1 - q0, q0, 1, &is_q);
+        VecScatterCreate(pctx.sy, is_q, hc.yB, is_q, &pctx.sc_from_p);
+        ISDestroy(&is_q);
+      }
+      pctx.mode = 2; // P_apply calls KSPSolve(pctx.kspP, sx, sy) via scatter
+      if (g_rank == 0)
+        std::cout << "  [P0] ScaLAPACK distributed dense Cholesky factored " << L << " x " << L
+                  << " in " << (tf1 - tf0) << " s" << std::endl;
+    }
+    else if (pctx.mode > 0)
     {
       Vec dA;
       MatCreateVecs(MtA, &dA, NULL);
@@ -910,7 +1205,10 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     PetscTime(&ts);
     const double t0 = n * nmA.deltat;
 
-    // ---------------- FREE A: one implicit step, physical load at t_{n+1}
+    // ---------------- FREE A & FREE B (overlapped concurrently in MPMD mode!)
+    if (use_sem3d) semB.free_start(n);
+
+    // FREE A: one implicit step, physical load at t_{n+1}
     VecCopy(uA, uAp); VecAXPY(uAp, nmA.deltat, vA); VecAXPY(uAp, (0.5 - nmA.beta) * nmA.deltat * nmA.deltat, aA);
     VecCopy(vA, vAp); VecAXPY(vAp, (1.0 - nmA.gamma) * nmA.deltat, aA);
     MatMult(KA, uAp, rA); VecScale(rA, -1.0);
@@ -920,9 +1218,9 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     VecWAXPY(uA, nmA.beta * nmA.deltat * nmA.deltat, aA, uAp);
     VecWAXPY(vA, nmA.gamma * nmA.deltat, aA, vAp);
 
-    // ---------------- FREE B: m explicit steps, load + (1 - j/m) C_B^T Lambda^0
+    // FREE B: wait for SEM3D (or run libMesh B)
     if (use_sem3d)
-      semB.free_step(n, gapv);
+      semB.free_wait(gapv);
     else
     {
       MatMultTranspose(CB, lam0, lamB);
@@ -1014,17 +1312,18 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     }
     total_its += its;
 
-    // ---------------- CORRECT A:  U_A = V_A - W_A,  W_A from rest, C_A^T Lambda
+    // ---------------- CORRECT A & CORRECT B (overlapped concurrently in MPMD mode!)
+    double sem_stats[6] = {0, 0, 0, 0, 0, 0};
+    if (use_sem3d) semB.correct_start(lam);
+
     MatMultTranspose(CA, lam, rA);
     KSPSolve(kspA, rA, wA);
     VecAXPY(uA, -nmA.beta * nmA.deltat * nmA.deltat, wA);
     VecAXPY(vA, -nmA.gamma * nmA.deltat, wA);
     VecAXPY(aA, -1.0, wA);
 
-    // ---------------- CORRECT B:  U_B = V_B + W_B, m ramped steps on the halo
-    double sem_stats[6] = {0, 0, 0, 0, 0, 0};
     if (use_sem3d)
-      semB.correct(lam, gapv, sem_stats);
+      semB.correct_wait(gapv, sem_stats);
     else
     {
       MatMultTranspose(Bh.C, lam, Bh.f);
@@ -1088,9 +1387,14 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   KSPDestroy(&kspH);
   KSPDestroy(&kspA);
   if (kspB) KSPDestroy(&kspB);
+  if (pctx.sc_to_p) VecScatterDestroy(&pctx.sc_to_p);
+  if (pctx.sc_from_p) VecScatterDestroy(&pctx.sc_from_p);
+  if (pctx.sx) VecDestroy(&pctx.sx);
+  if (pctx.sy) VecDestroy(&pctx.sy);
   if (pctx.kspP) KSPDestroy(&pctx.kspP);
   if (pctx.P) MatDestroy(&pctx.P);
   if (pctx.dinv) VecDestroy(&pctx.dinv);
+  if (hc.HB) MatDestroy(&hc.HB);
   MatDestroy(&H);
   for (Mat* M : {&MtA, &KA, &MtB, &KB, &CA, &CB}) if (*M) MatDestroy(M);
   if (DA) MatDestroy(&DA);
