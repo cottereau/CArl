@@ -41,6 +41,21 @@
  *         [-ph_recycle 40] [-ph_halo 1] [-ph_check_dense H.petscmat]
  *  Writes <out>/results/{disp,speed}_{A,B}_<n m>.petscvec, <out>/ph_gap.dat
  *  (step gap |C_A v_A|) and <out>/ph_cg.dat (per-step CG statistics).
+ *
+ *  Explicit A with its own sub-cycle (case 14, see ph_explicit_model.h):
+ *    -ph_A explicit -ph_mA <mA>   A takes mA central-difference steps of dT/mA
+ *         per coarse step (NewmarkParametersA: deltat = dT, beta = 0); FREE
+ *         carries -(1-j/mA) C_A^T Lambda^0, CORRECT the halo ramp of Lambda^m,
+ *         H_A = C_A R_A C_A^T by the same halo ramp (checked vs full A).
+ *    -ph_hf_file <H_A>  precomputed H_A (HB_MAGIC or .petscmat), live-checked
+ *    -ph_dump_hf <out>  with -ph_pc exact_p0: write the dense H_A it computes
+ *    -ph_hf_blk 128     columns per dense ramp block
+ *    -ph_out_every N    write {disp,speed} vectors every N coarse steps (default 1, 0 never)
+ *    -ph_g5_every N     every N steps replay A's step as one sub-cycle under the
+ *         total interface force, compare with FREE + correction (ph_g5.dat)
+ *    writes <out>/ph_energy_A.dat (E_A kin/pot and the cumulative source work)
+ *  ForcePrepareMethod SparseSeries: f_A(t) = S g(t) (SourceMatrixA, SourceSeriesA,
+ *    SourceDtA in ForcePrepareParams), evaluated only on the series grid.
  */
 
 #include "CArl_loop_dyn.h"
@@ -422,6 +437,8 @@ struct HCtx
   BLocal* B = NULL;  // halo B (libMesh mode)
   Sem3DB* semB = NULL; // MPMD SEM3D (sem3d mode)
   Mat HB = NULL;     // optional precomputed H_B (MATMPIDENSE or MATMPIAIJ)
+  BLocal* Aex = NULL; // explicit A (-ph_A explicit): halo ramp of mA sub-steps
+  Mat HF = NULL;     // optional precomputed H_A of the explicit A (-ph_hf_file)
   Vec yB;            // L work
   long n_apply = 0;
 };
@@ -430,11 +447,21 @@ PetscErrorCode H_mult(Mat H, Vec p, Vec y)
 {
   HCtx* c;
   MatShellGetContext(H, &c);
-  // A: C_A (gA dT Mtilde_A^-1) C_A^T p
-  MatMultTranspose(c->CA, p, c->tA);
-  KSPSolve(c->kspA, c->tA, c->sA);
-  MatMult(c->CA, c->sA, y);
-  VecScale(y, c->sclA);
+  if (c->HF)                      // explicit A, precomputed H_A
+    MatMult(c->HF, p, y);
+  else if (c->Aex)                // explicit A: C_A R_A C_A^T p, mA-step halo ramp
+  {
+    MatMultTranspose(c->Aex->C, p, c->Aex->f);
+    c->Aex->ramp_from_rest(c->Aex->f);
+    MatMult(c->Aex->C, c->Aex->v, y);
+  }
+  else                            // implicit A: C_A (gA dT Mtilde_A^-1) C_A^T p
+  {
+    MatMultTranspose(c->CA, p, c->tA);
+    KSPSolve(c->kspA, c->tA, c->sA);
+    MatMult(c->CA, c->sA, y);
+    VecScale(y, c->sclA);
+  }
   // B: precomputed H_B (dense or sparse AIJ) OR live halo APPLY
   if (c->HB)
     MatMult(c->HB, p, c->yB);
@@ -663,6 +690,8 @@ double rel(Vec x, Vec ref)
 }
 } // namespace
 
+#include "ph_explicit_model.h"   // explicit A, SparseSeries, dense ramp H, HB_MAGIC writer
+
 // =========================================================================
 int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm inter_comm)
 {
@@ -682,16 +711,49 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   carl::feti_loop_dyn_params ip;
   get_input_params(field_parser, ip);
   const carl::NewmarkParams nmA = ip.newmark_A, nmB = ip.newmark_B;
-  const int m = ip.inner_loop_times;
+  // m = dT / dt_B, ROUNDED (the deck parser truncates: 2.97e-3 / 1.485e-3 can give 1)
+  const int m = std::max(1, (int) std::lround(nmA.deltat / nmB.deltat));
+  if (std::abs(m * nmB.deltat - nmA.deltat) > 1e-9 * nmA.deltat)
+    die("dT_A = " + std::to_string(nmA.deltat) + " is not an integer multiple of dt_B = " + std::to_string(nmB.deltat));
+  if (m != ip.inner_loop_times && g_rank == 0)
+    std::cout << "[PH-mf] WARNING: deck parser m = " << ip.inner_loop_times << " (truncated), using m = " << m << std::endl;
   if (nmA.alpha != 0.0 || nmB.alpha != 0.0) die("HHT alpha != 0 is not supported");
-  if (ip.force_prepare_method != carl::ForcePrepareMethod::MODAL_PRODUCT)
-    die("only ForcePrepareMethod Product (modal x time series) is supported");
+  const bool sparse_src = ip.force_prepare_method == carl::ForcePrepareMethod::SPARSE_SERIES;
+  if (ip.force_prepare_method != carl::ForcePrepareMethod::MODAL_PRODUCT && !sparse_src)
+    die("ForcePrepareMethod must be ModalProduct (modal x time series) or SparseSeries");
+
+  // A: implicit (one Newmark step of dT per coarse step) or explicit with its
+  // own sub-cycle of mA steps of dT / mA (NewmarkParametersA keeps deltat = dT,
+  // the coarse step, so that m and the step count stay those of the deck)
+  char a_mode[32] = "implicit";
+  PetscInt mA = 1;
+  PetscOptionsGetString(NULL, NULL, "-ph_A", a_mode, sizeof(a_mode), NULL);
+  PetscOptionsGetInt(NULL, NULL, "-ph_mA", &mA, NULL);
+  const bool A_explicit = std::string(a_mode) == "explicit";
+  if (!A_explicit && std::string(a_mode) != "implicit") die("-ph_A must be implicit or explicit");
+  if (A_explicit && (mA < 1 || nmA.beta != 0.0))
+    die("-ph_A explicit needs -ph_mA >= 1 and beta_A = 0 (NewmarkParametersA: deltat = coarse dT)");
+  carl::NewmarkParams nmAs = nmA;      // A's sub-step (explicit A)
+  if (A_explicit) nmAs.deltat = nmA.deltat / (double) mA;
 
   carl::dyn_force_params fp;
+  std::string src_mat, src_bin;
+  double src_dt = 0.0;
   {
     GetPot fparser;
     fparser.parse_input_file(ip.force_prepare_params, "#", "\n", " \t\n");
-    carl::get_input_params(fparser, ip.force_prepare_method, fp);
+    if (sparse_src)
+    {
+      if (!fparser.search(1, "SourceMatrixA") ) die("SparseSeries: missing SourceMatrixA");
+      src_mat = fparser.next(src_mat);
+      if (!fparser.search(1, "SourceSeriesA")) die("SparseSeries: missing SourceSeriesA");
+      src_bin = fparser.next(src_bin);
+      if (!fparser.search(1, "SourceDtA")) die("SparseSeries: missing SourceDtA");
+      src_dt = fparser.next(src_dt);
+      if (!use_sem3d) die("SparseSeries is wired for -ph_B sem3d (B carries no external load)");
+    }
+    else
+      carl::get_input_params(fparser, ip.force_prepare_method, fp);
   }
 
   // ------------------------------------------------------------ options
@@ -712,11 +774,27 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   PetscOptionsGetString(NULL, NULL, "-ph_check_dense", dense_path, sizeof(dense_path), &has_dense);
   PetscOptionsGetString(NULL, NULL, "-ph_cb_band", cb_band_path, sizeof(cb_band_path), &has_cb_band);
   PetscOptionsGetString(NULL, NULL, "-ph_hb_file", hb_path, sizeof(hb_path), &has_hb);
+  char hf_path[PETSC_MAX_PATH_LEN] = "", hf_dump[PETSC_MAX_PATH_LEN] = "";
+  PetscBool has_hf = PETSC_FALSE, has_hf_dump = PETSC_FALSE;
+  PetscInt hf_blk = 128, g5_every = 0;
+  PetscOptionsGetString(NULL, NULL, "-ph_hf_file", hf_path, sizeof(hf_path), &has_hf);
+  PetscOptionsGetString(NULL, NULL, "-ph_dump_hf", hf_dump, sizeof(hf_dump), &has_hf_dump);
+  PetscOptionsGetInt(NULL, NULL, "-ph_hf_blk", &hf_blk, NULL);
+  PetscOptionsGetInt(NULL, NULL, "-ph_g5_every", &g5_every, NULL);
+  PetscInt out_every = 1;                // write {disp,speed}_{A,B} every N coarse steps (0: never)
+  PetscOptionsGetInt(NULL, NULL, "-ph_out_every", &out_every, NULL);
+  if ((has_hf || has_hf_dump || g5_every > 0) && !A_explicit)
+    die("-ph_hf_file / -ph_dump_hf / -ph_g5_every need -ph_A explicit");
+  if (has_hf_dump && (has_hf || std::string(pcmode) != "exact_p0"))
+    die("-ph_dump_hf writes the H_A that -ph_pc exact_p0 computes (and is pointless with -ph_hf_file)");
 
   if (g_rank == 0)
   {
     std::cout << "\n[PH-mf] Time-PH, matrix-free interface CG, "
               << (use_sem3d ? "MPMD SEM3D (model B)" : "one process group") << "\n"
+              << "  A: " << (A_explicit ? "EXPLICIT, mA = " + std::to_string((long) mA) + ", dt_A = "
+                                         + std::to_string(nmAs.deltat) : std::string("implicit"))
+              << (sparse_src ? ", source SparseSeries" : ", source ModalProduct") << "\n"
               << "  m = " << m << ", dT_A = " << nmA.deltat << " (beta " << nmA.beta
               << ", gamma " << nmA.gamma << "), dt_B = " << nmB.deltat << " (beta "
               << nmB.beta << ", gamma " << nmB.gamma << "), steps = " << nsteps << "\n"
@@ -750,17 +828,31 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   MatGetSize(CA, &L, &nA);
   MatGetSize(CB, NULL, &nB);
 
-  Vec modalA = load_vec(fp.modal_A), modalB = NULL;
+  Vec modalA = NULL, modalB = NULL;
   Series serA, serB;
-  serA.read(fp.time_series_A);
+  SparseSeries srcA;
+  if (sparse_src)
+    srcA.load(src_mat, src_bin, src_dt, MtA);
+  else
+  {
+    modalA = load_vec(fp.modal_A);
+    serA.read(fp.time_series_A);
+  }
   if (!use_sem3d)
   {
     modalB = load_vec(fp.modal_B);
     serB.read(fp.time_series_B);
   }
+  // r += f_A^ext(t)
+  auto add_src = [&](double t, Vec r) {
+    if (sparse_src) { srcA.eval(t, srcA.f); VecAXPY(r, 1.0, srcA.f); }
+    else            VecAXPY(r, serA.at(t), modalA);
+  };
 
-  // ------------------------------------------- A: factorise Mtilde_A once
-  KSP kspA;
+  // ------------------------------------------- A: factorise Mtilde_A once (implicit A)
+  KSP kspA = NULL;
+  if (!A_explicit)
+  {
   KSPCreate(g_comm, &kspA);
   KSPSetOptionsPrefix(kspA, "a_");
   KSPSetOperators(kspA, MtA, MtA);
@@ -773,6 +865,7 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   }
   KSPSetFromOptions(kspA);
   KSPSetUp(kspA);
+  }
 
   // ------------------------------------------- B: libMesh or MPMD SEM3D
   Vec dB = NULL, dinvB = NULL;
@@ -884,6 +977,72 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     hc.B = &Bh;
   }
 
+  // ------------------------------------------- explicit A: diagonal mass + halo
+  BLocal Ah;
+  IS isA_all = NULL, isA_halo = NULL;
+  Vec dA = NULL, dinvA = NULL;
+  if (A_explicit)
+  {
+    MatCreateVecs(MtA, &dA, NULL);
+    MatGetDiagonal(MtA, dA);
+    {
+      Vec x, y, z;
+      VecDuplicate(dA, &x); VecDuplicate(dA, &y); VecDuplicate(dA, &z);
+      PetscRandom rnd;
+      PetscRandomCreate(g_comm, &rnd);
+      PetscRandomSetFromOptions(rnd);
+      VecSetRandom(x, rnd);
+      PetscRandomDestroy(&rnd);
+      MatMult(MtA, x, y);
+      VecPointwiseMult(z, dA, x);
+      const double off = rel(z, y);
+      if (g_rank == 0) std::cout << "  check Mtilde_A diagonal: ||Mx - diag(M) x|| / ||Mx|| = " << off << std::endl;
+      if (off > 1e-13) die("-ph_A explicit needs a diagonal (GaussLobatto / lumped) mass for A");
+      VecDestroy(&x); VecDestroy(&y); VecDestroy(&z);
+    }
+    VecDuplicate(dA, &dinvA);
+    VecCopy(dA, dinvA);
+    VecReciprocal(dinvA);
+    PetscInt a0, a1;
+    MatGetOwnershipRange(KA, &a0, &a1);
+    ISCreateStride(g_comm, a1 - a0, a0, 1, &isA_all);
+    isA_halo = use_halo ? ramp_halo(CA, KA, DA, (int) mA, "A") : NULL;
+    if (!isA_halo) ISDuplicate(isA_all, &isA_halo);
+    Ah.setup(KA, DA, CA, dinvA, isA_halo, nmAs, (int) mA);
+    hc.Aex = &Ah;
+    if (sparse_src)
+    {
+      const long nin = srcA.rows_in(isA_halo);
+      if (g_rank == 0)
+        std::cout << "  check envelope: source rows inside A's " << mA << "-hop halo = " << nin
+                  << (nin == 0 ? "  (OK: band correction never touches the source)" :
+                                 "  WARNING: envelope rule violated, W_src is approximate") << std::endl;
+    }
+    if (has_hf)
+    {
+      hc.HF = load_hb_matrix(std::string(hf_path), hc.yB, L, (int) mA, nmAs.deltat);
+      Vec p, y1, y2;
+      VecDuplicate(hc.yB, &p); VecDuplicate(p, &y1); VecDuplicate(p, &y2);
+      PetscRandom rnd;
+      PetscRandomCreate(g_comm, &rnd);
+      PetscRandomSetSeed(rnd, 20261208);
+      PetscRandomSeed(rnd);
+      for (int iv = 0; iv < 2; ++iv)
+      {
+        VecSetRandom(p, rnd);
+        MatMult(hc.HF, p, y1);
+        MatMultTranspose(Ah.C, p, Ah.f); Ah.ramp_from_rest(Ah.f); MatMult(Ah.C, Ah.v, y2);
+        const double err = rel(y1, y2);
+        if (g_rank == 0)
+          std::cout << "  check precomputed H_A vec " << (iv + 1) << ": ||H_A_pre p - H_A_live p|| / ||H_A_live p|| = "
+                    << err << std::endl;
+        if (err > 1e-11) die("precomputed H_A failed the live-APPLY exactness check");
+      }
+      PetscRandomDestroy(&rnd);
+      VecDestroy(&p); VecDestroy(&y1); VecDestroy(&y2);
+    }
+  }
+
   // ------------------------------------------- optional precomputed H_B
   if (has_hb)
   {
@@ -962,6 +1121,21 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
       Bf.destroy();
       VecDestroy(&yh); VecDestroy(&yf);
     }
+    if (A_explicit && use_halo)
+    {
+      BLocal Af;
+      Af.setup(KA, DA, CA, dinvA, isA_all, nmAs, (int) mA);
+      Vec yh, yf;
+      VecDuplicate(p, &yh); VecDuplicate(p, &yf);
+      MatMultTranspose(Ah.C, p, Ah.f); Ah.ramp_from_rest(Ah.f); MatMult(Ah.C, Ah.v, yh);
+      MatMultTranspose(Af.C, p, Af.f); Af.ramp_from_rest(Af.f); MatMult(Af.C, Af.v, yf);
+      const double d = rel(yh, yf);
+      if (g_rank == 0)
+        std::cout << "  check A halo: ||C_A R_A C_A^T p (halo) - (full A)|| / ||full|| = " << d << std::endl;
+      if (d > 1e-12) die("A halo R_A differs from full-A R_A: domain of dependence not captured");
+      Af.destroy();
+      VecDestroy(&yh); VecDestroy(&yf);
+    }
     if (has_dense)
     {
       Mat Hd = load_mat(dense_path);
@@ -987,7 +1161,39 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     if (pctx.mode == 3)
     {
       if (!hc.HB) die("-ph_pc exact_p0 requires -ph_hb_file <hb>");
-      Mat HA0 = compute_exact_HA0_dense(CA, kspA, nmA.gamma * nmA.deltat, hc.yB);
+      Mat HA0 = NULL;
+      if (!A_explicit)
+        HA0 = compute_exact_HA0_dense(CA, kspA, nmA.gamma * nmA.deltat, hc.yB);
+      else if (hc.HF)
+        MatConvert(hc.HF, MATMPIDENSE, MAT_INITIAL_MATRIX, &HA0);     // copy (HF stays in H_mult)
+      else
+      {
+        // explicit A: H_A = C_A R_A C_A^T exactly, by blocked dense ramps on A's halo
+        PetscLogDouble th0, th1;
+        PetscTime(&th0);
+        HA0 = ramp_dense_H(Ah, hc.yB, hf_blk, "H_A");
+        PetscTime(&th1);
+        const double asA = asym_F(HA0);
+        if (g_rank == 0)
+          std::cout << "  [P0] explicit H_A (" << L << " x " << L << ", mA " << mA << ") by dense ramps in "
+                    << (th1 - th0) << " s, ||H_A - H_A^T||_F / ||H_A||_F = " << asA << std::endl;
+        Vec p, y1, y2;                                                   // dense vs live (G2)
+        VecDuplicate(hc.yB, &p); VecDuplicate(p, &y1); VecDuplicate(p, &y2);
+        PetscRandom rnd;
+        PetscRandomCreate(g_comm, &rnd);
+        PetscRandomSetSeed(rnd, 20261209);
+        PetscRandomSeed(rnd);
+        VecSetRandom(p, rnd);
+        PetscRandomDestroy(&rnd);
+        MatMult(HA0, p, y1);
+        MatMultTranspose(Ah.C, p, Ah.f); Ah.ramp_from_rest(Ah.f); MatMult(Ah.C, Ah.v, y2);
+        const double err = rel(y1, y2);
+        if (g_rank == 0)
+          std::cout << "  check dense H_A vs live APPLY: " << err << std::endl;
+        if (err > 1e-11) die("dense H_A differs from the live APPLY");
+        VecDestroy(&p); VecDestroy(&y1); VecDestroy(&y2);
+        if (has_hf_dump) dump_hb_magic(HA0, std::string(hf_dump), (int) mA, 3, nmAs.deltat, asA);
+      }
       Mat HB_den = NULL;
       PetscBool is_den = PETSC_FALSE;
       PetscObjectTypeCompareAny((PetscObject) hc.HB, &is_den, MATMPIDENSE, MATSEQDENSE, "");
@@ -1053,33 +1259,34 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     }
     else if (pctx.mode > 0)
     {
-      Vec dA;
-      MatCreateVecs(MtA, &dA, NULL);
+      Vec dAp;
+      MatCreateVecs(MtA, &dAp, NULL);
       if (std::string(pcA) == "lump")
       {
         // row sums of M_A = Mtilde_A - beta dT^2 K_A - gamma dT D_A
         Vec one;
-        VecDuplicate(dA, &one);
+        VecDuplicate(dAp, &one);
         VecSet(one, 1.0);
         Mat MA;
         MatDuplicate(MtA, MAT_COPY_VALUES, &MA);
-        MatAXPY(MA, -nmA.beta * nmA.deltat * nmA.deltat, KA, DIFFERENT_NONZERO_PATTERN);
-        if (DA) MatAXPY(MA, -nmA.gamma * nmA.deltat, DA, DIFFERENT_NONZERO_PATTERN);
-        MatMult(MA, one, dA);
+        MatAXPY(MA, -nmAs.beta * nmAs.deltat * nmAs.deltat, KA, DIFFERENT_NONZERO_PATTERN);
+        if (DA) MatAXPY(MA, -nmAs.gamma * nmAs.deltat, DA, DIFFERENT_NONZERO_PATTERN);
+        MatMult(MA, one, dAp);
         MatDestroy(&MA);
         VecDestroy(&one);
       }
       else if (std::string(pcA) == "diag")
-        MatGetDiagonal(MtA, dA);
+        MatGetDiagonal(MtA, dAp);
       else
         die("-ph_pc_A must be diag or lump");
-      VecReciprocal(dA);
-      Mat PA = cdct(CA, dA), PB = cdct(CB, dinvB);
-      MatScale(PA, nmA.gamma * nmA.deltat);
+      VecReciprocal(dAp);
+      Mat PA = cdct(CA, dAp), PB = cdct(CB, dinvB);
+      // implicit A: gA dT; explicit A (ramp of mA steps): gA dt_A (mA + 1) / 2, as for B
+      MatScale(PA, A_explicit ? nmAs.gamma * nmAs.deltat * 0.5 * (mA + 1.0) : nmA.gamma * nmA.deltat);
       MatAXPY(PA, nmB.gamma * nmB.deltat * 0.5 * (m + 1.0), PB, DIFFERENT_NONZERO_PATTERN);
       pctx.P = PA;
       MatDestroy(&PB);
-      VecDestroy(&dA);
+      VecDestroy(&dAp);
       if (pctx.mode == 2)
       {
         KSPCreate(g_comm, &pctx.kspP);
@@ -1141,6 +1348,30 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   MatCreateVecs(MtA, &uA, NULL);
   for (Vec* w : {&vA, &aA, &uAp, &vAp, &rA, &tA2, &wA}) VecDuplicate(uA, w);
   for (Vec w : {uA, vA, aA}) VecZeroEntries(w);
+  // explicit A: source force (now / previous sub-step), C_A^T Lambda^0 and ^m,
+  // work vectors for the source work W_src and the G5 superposition replay
+  Vec fsA = NULL, fsAp = NULL, lamA0 = NULL, lamAm = NULL, uOld = NULL, du = NULL, FA = NULL;
+  Vec uS = NULL, vS = NULL, aS = NULL;
+  double W_src = 0.0;
+  if (A_explicit)
+  {
+    for (Vec* w : {&fsA, &fsAp, &lamA0, &lamAm, &uOld, &du, &FA, &uS, &vS, &aS}) VecDuplicate(uA, w);
+    VecZeroEntries(fsAp);
+    add_src(0.0, fsAp);                                   // f(0); A starts at rest: a0 = M^-1 f(0)
+    VecPointwiseMult(aA, dinvA, fsAp);
+    VecZeroEntries(lamA0);
+  }
+  // one explicit sub-step of A (dt_A, beta_A = 0) under the total force F
+  auto stepA = [&](Vec u, Vec v, Vec a, Vec F) {
+    const double h = nmAs.deltat;
+    VecCopy(u, uAp); VecAXPY(uAp, h, v); VecAXPY(uAp, (0.5 - nmAs.beta) * h * h, a);
+    VecCopy(v, vAp); VecAXPY(vAp, (1.0 - nmAs.gamma) * h, a);
+    MatMult(KA, uAp, rA); VecAYPX(rA, -1.0, F);
+    if (DA) { MatMult(DA, vAp, tA2); VecAXPY(rA, -1.0, tA2); }
+    VecPointwiseMult(a, dinvA, rA);
+    VecWAXPY(u, nmAs.beta * h * h, a, uAp);
+    VecWAXPY(v, nmAs.gamma * h, a, vAp);
+  };
   Vec uB = NULL, vB = NULL, aB = NULL, upB = NULL, vpB = NULL, rB = NULL, tB = NULL, lamB = NULL, fB = NULL;
   if (!use_sem3d)
   {
@@ -1156,9 +1387,22 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   int n_hist = 0;
   std::deque<Vec> W, HW;
 
-  std::ofstream fgap, fcg, fsem;
+  std::ofstream fgap, fcg, fsem, fenA, fg5;
   if (g_rank == 0)
   {
+    if (A_explicit)
+    {
+      fenA.open(outdir + "/ph_energy_A.dat");
+      fenA.precision(15);
+      fenA << "# step t E_A_kin E_A_pot E_A W_src(cumulative)" << std::endl;
+      fenA << "0 0 0 0 0 0" << std::endl;
+    }
+    if (g5_every > 0)
+    {
+      fg5.open(outdir + "/ph_g5.dat");
+      fg5.precision(6);
+      fg5 << "# step rel_u rel_v rel_a  (FREE + halo correction vs one-shot sub-cycle with the total interface force)" << std::endl;
+    }
     fgap.open(outdir + "/ph_gap.dat");
     fgap.precision(10);
     fcg.open(outdir + "/ph_cg.dat");
@@ -1208,15 +1452,42 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     // ---------------- FREE A & FREE B (overlapped concurrently in MPMD mode!)
     if (use_sem3d) semB.free_start(n);
 
+    const bool g5_now = g5_every > 0 && ((n + 1) % g5_every == 0);
+    if (A_explicit)
+    {
+      // FREE A: mA explicit sub-steps, source at t_j, interface -(1 - j/mA) C_A^T Lambda^0
+      MatMultTranspose(CA, lam0, lamA0);
+      if (g5_now) { VecCopy(uA, uS); VecCopy(vA, vS); VecCopy(aA, aS); }
+      for (int j = 1; j <= mA; ++j)
+      {
+        VecZeroEntries(fsA);
+        add_src(t0 + j * nmAs.deltat, fsA);
+        VecCopy(fsA, FA);
+        VecAXPY(FA, -(1.0 - (double) j / (double) mA), lamA0);
+        VecCopy(uA, uOld);
+        stepA(uA, vA, aA, FA);
+        // W_src += (f_{j-1} + f_j)/2 . (u_j - u_{j-1})   (exact on the corrected path:
+        // the band correction lives on A's halo, where S has no rows - envelope check)
+        VecWAXPY(du, -1.0, uOld, uA);
+        VecAXPY(fsAp, 1.0, fsA);
+        PetscScalar w;
+        VecDot(fsAp, du, &w);
+        W_src += 0.5 * PetscRealPart(w);
+        VecCopy(fsA, fsAp);
+      }
+    }
+    else
+    {
     // FREE A: one implicit step, physical load at t_{n+1}
     VecCopy(uA, uAp); VecAXPY(uAp, nmA.deltat, vA); VecAXPY(uAp, (0.5 - nmA.beta) * nmA.deltat * nmA.deltat, aA);
     VecCopy(vA, vAp); VecAXPY(vAp, (1.0 - nmA.gamma) * nmA.deltat, aA);
     MatMult(KA, uAp, rA); VecScale(rA, -1.0);
     if (DA) { MatMult(DA, vAp, tA2); VecAXPY(rA, -1.0, tA2); }
-    VecAXPY(rA, serA.at(t0 + nmA.deltat), modalA);
+    add_src(t0 + nmA.deltat, rA);
     KSPSolve(kspA, rA, aA);
     VecWAXPY(uA, nmA.beta * nmA.deltat * nmA.deltat, aA, uAp);
     VecWAXPY(vA, nmA.gamma * nmA.deltat, aA, vAp);
+    }
 
     // FREE B: wait for SEM3D (or run libMesh B)
     if (use_sem3d)
@@ -1316,11 +1587,24 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     double sem_stats[6] = {0, 0, 0, 0, 0, 0};
     if (use_sem3d) semB.correct_start(lam);
 
+    if (A_explicit)
+    {
+      // CORRECT A: response to the ramp -(j/mA) C_A^T Lambda^m from rest, on A's halo
+      MatMultTranspose(Ah.C, lam, Ah.f);
+      Ah.ramp_from_rest(Ah.f);
+      Vec sub;
+      VecGetSubVector(uA, isA_halo, &sub); VecAXPY(sub, -1.0, Ah.u); VecRestoreSubVector(uA, isA_halo, &sub);
+      VecGetSubVector(vA, isA_halo, &sub); VecAXPY(sub, -1.0, Ah.v); VecRestoreSubVector(vA, isA_halo, &sub);
+      VecGetSubVector(aA, isA_halo, &sub); VecAXPY(sub, -1.0, Ah.a); VecRestoreSubVector(aA, isA_halo, &sub);
+    }
+    else
+    {
     MatMultTranspose(CA, lam, rA);
     KSPSolve(kspA, rA, wA);
     VecAXPY(uA, -nmA.beta * nmA.deltat * nmA.deltat, wA);
     VecAXPY(vA, -nmA.gamma * nmA.deltat, wA);
     VecAXPY(aA, -1.0, wA);
+    }
 
     if (use_sem3d)
       semB.correct_wait(gapv, sem_stats);
@@ -1337,6 +1621,44 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
       MatMult(CB, vB, gapv);
     }
 
+    // ---------------- G5: replay the step as ONE sub-cycle under the total interface
+    // force -[(1 - j/mA) Lambda^0 + (j/mA) Lambda^m] C_A^T and compare with FREE +
+    // halo correction (the three-hook contract: linearity + halo sufficiency)
+    if (A_explicit && g5_now)
+    {
+      MatMultTranspose(CA, lam, lamAm);
+      Vec u2, v2, a2;
+      VecDuplicate(uA, &u2); VecDuplicate(uA, &v2); VecDuplicate(uA, &a2);
+      VecCopy(uS, u2); VecCopy(vS, v2); VecCopy(aS, a2);
+      for (int j = 1; j <= mA; ++j)
+      {
+        const double w1 = (double) j / (double) mA;
+        VecZeroEntries(FA);
+        add_src(t0 + j * nmAs.deltat, FA);
+        VecAXPY(FA, -(1.0 - w1), lamA0);
+        VecAXPY(FA, -w1, lamAm);
+        stepA(u2, v2, a2, FA);
+      }
+      const double eu = rel(uA, u2), ev = rel(vA, v2), ea = rel(aA, a2);
+      if (g_rank == 0)
+      {
+        fg5 << n + 1 << " " << eu << " " << ev << " " << ea << std::endl;
+        std::printf("  G5 step %d: rel diff u %.2e  v %.2e  a %.2e\n", n + 1, eu, ev, ea);
+      }
+      VecDestroy(&u2); VecDestroy(&v2); VecDestroy(&a2);
+    }
+    if (A_explicit)
+    {
+      PetscScalar ek, ep;
+      VecPointwiseMult(du, dA, vA);
+      VecDot(du, vA, &ek);
+      MatMult(KA, uA, du);
+      VecDot(du, uA, &ep);
+      if (g_rank == 0)
+        fenA << n + 1 << " " << (n + 1) * nmA.deltat << " " << 0.5 * PetscRealPart(ek) << " "
+             << 0.5 * PetscRealPart(ep) << " " << 0.5 * PetscRealPart(ek + ep) << " " << W_src << std::endl;
+    }
+
     // ---------------- corrected gap, history
     MatMult(CA, vA, cav);
     VecAYPX(gapv, -1.0, cav);
@@ -1347,7 +1669,7 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
     VecCopy(b0, bm1);     VecCopy(b, b0);
     n_hist = std::min(n_hist + 1, 2);
 
-    out((n + 1) * m);
+    if (out_every > 0 && (n + 1) % out_every == 0) out((n + 1) * m);
     PetscLogDouble te;
     PetscTime(&te);
     if (g_rank == 0)
@@ -1380,8 +1702,14 @@ int run_ph(int argc, char** argv, MPI_Comm carl_comm, bool use_sem3d, MPI_Comm i
   for (Vec& w : HW) VecDestroy(&w);
   for (Vec* w : {&uA, &vA, &aA, &uAp, &vAp, &rA, &tA2, &wA, &uB, &vB, &aB, &upB, &vpB, &rB, &tB, &lamB, &fB,
                  &lam, &lam0, &lamm1, &b, &b0, &bm1, &x0, &Hx0, &gapv, &cav, &d, &Hd,
-                 &hc.tA, &hc.sA, &hc.yB, &dB, &dinvB, &modalA, &modalB})
+                 &hc.tA, &hc.sA, &hc.yB, &dB, &dinvB, &modalA, &modalB,
+                 &fsA, &fsAp, &lamA0, &lamAm, &uOld, &du, &FA, &uS, &vS, &aS, &dA, &dinvA})
     if (*w) VecDestroy(w);
+  if (A_explicit) Ah.destroy();
+  if (isA_all) ISDestroy(&isA_all);
+  if (isA_halo) ISDestroy(&isA_halo);
+  if (hc.HF) MatDestroy(&hc.HF);
+  srcA.destroy();
   if (use_sem3d) semB.destroy();
   else           Bh.destroy();
   KSPDestroy(&kspH);

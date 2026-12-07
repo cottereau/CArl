@@ -91,7 +91,7 @@ enum ForcePrepareMethod{
   MODAL_CONSTANT = 1,
   MODAL_LINEAR = 2,
   MODAL_PRODUCT = 3,
-
+  SPARSE_SERIES = 4,   // f_A(t) = S g(t), S.petscmat + series.bin (CArl_PH_persistent_mf only)
 };
 // [DYN]
 enum ForceInterpolationMethod{

@@ -206,6 +206,9 @@ void get_input_params(GetPot& field_parser,
     }else if(prepare_method == "modalproduct"){
       input_params.force_prepare_method = carl::ForcePrepareMethod::MODAL_PRODUCT;
       std::cout << "- ForcePrepareMethod: ModalProduct"<< std::endl;
+    }else if(prepare_method == "sparseseries"){
+      input_params.force_prepare_method = carl::ForcePrepareMethod::SPARSE_SERIES;
+      std::cout << "- ForcePrepareMethod: SparseSeries (CArl_PH_persistent_mf only)"<< std::endl;
     }else{
       homemade_error_msg("[CArl Parameters]ERROR! Invalid force prepare method!");
     }
