@@ -22,6 +22,28 @@ More detail on usage and examples can be found on the [related help web page](ht
 
 ---
 
+## 🌊 PRELIMINARY RESULTS — 3D SEISMIC SSI (`libMesh` ↔ `SEM3D`)
+
+Preliminary live **Multiple-Program Multiple-Data (MPMD)** 3D seismic Soil–Structure Interaction (SSI) benchmark coupling an **implicit finite-element superstructure** ([libMesh](https://libmesh.github.io), `HEX27`, Newmark β = 1/4, γ = 1/2) with an **explicit high-order spectral-element earth crust** ([SEM3D](https://github.com/sem3d/SEM), `ngll = 5` + 3D CPML absorbing boundaries) through **matrix-free multi-rate Prakash–Hjelmstad (Time-PH) Arlequin coupling**:
+
+![Live MPMD 3D SSI coupling between 6.12M-DOF SEM3D crust and libMesh HEX27 building](docs/images/ssi_libmesh_sem3d_coupled.gif)
+
+*Full coupled 3D wavefield (left: 6.12M-DOF `SEM3D` crust + buried M_xz seismic source + `libMesh` building cutaway) and zoom on the 3D Arlequin overlap band (right: `SEM3D` `ngll = 5` ↔ `libMesh` `HEX27`, structural displacement warped ×900).*
+
+![3D SSI scattered wavefield radiated by the building into the SEM3D half-space](docs/images/ssi_libmesh_sem3d_scattered.gif)
+
+*3D soil–structure interaction scattered wavefield (`v_SSI − v_FF`) radiated by the rocking building into the surrounding `SEM3D` + CPML half-space (left: 3D cutaway; right: free-surface `z = 0` signed scattered `v_x`).*
+
+| Quantity | Value |
+| --- | --- |
+| **Subdomains** | Model A: `libMesh` `HEX27` (76k DOFs, implicit `ΔT_A = 2.0 ms`) · Model B: `SEM3D` `ngll = 5` + 3D CPML (6.12M DOFs, explicit `Δt_B = 0.25 ms`) |
+| **Multi-rate ratio** | `m = ΔT_A / Δt_B = 8` (300 macro steps / 2,400 `SEM3D` sub-steps, `T = 0.60 s`) |
+| **Interface solver** | Matrix-free PCG with exact `O(halo)` `SEM3D` response, sparse `p_M = 2` mediator preconditioner, and H-orthonormal Krylov recycling |
+| **Verified accuracy** | Interface velocity gap `1.05e-10` · CPML energy absorption `99.9987%` (`-48.7 dB`) · Peak roof velocity vs. monolithic reference: `0.28%` |
+| **HPC deployment** | 48 MPI ranks (`16 CArl/libMesh + 32 SEM3D`) on 1 Adastra node (CINES) |
+
+---
+
 ## ⚙️ C++ / MPI IMPLEMENTATION
 
 The C++ / MPI implementation of the CArl software can be found in the directory `Cpp`. It is capable of interfacing with external solvers based on the [PETSc](http://www.mcs.anl.gov/petsc/) toolkit (including the libMesh solvers, when compiled with PETSc support). Two solvers are available:
