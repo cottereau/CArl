@@ -94,6 +94,7 @@ set ( CARL_PARSERS_DIR                  ${COMMON_SRC_DIR}/parsers )
 set ( COUPLING_MATRIX_DIR               ${COMMON_SRC_DIR}/coupling_matrix )
 set ( PETSC_MATRIX_OPERATIONS_DIR       ${COMMON_SRC_DIR}/PETSC_matrix_operations )
 set ( MISC_DIR                          ${COMMON_SRC_DIR}/misc )
+set ( CARL_V2_DIR                       ${COMMON_SRC_DIR}/carl_v2 )
 
 set ( TIME_MONO_DIR                     ${COMMON_SRC_DIR}/Time_Mono )
 
@@ -125,9 +126,12 @@ file ( GLOB CARL_TIME_MONO_EXECS "${EXEC_SRC_DIR}/CArl_Time_Mono/*.cpp" )
 file ( GLOB LIBMESH_EXT_EXECS "${EXT_LIBMESH_SOLVER_DIR}/*.cpp" )
 file ( GLOB LIBMESH_EXT_COMMON "${COMMON_EXT_LIBMESH_SOLVER_DIR}/*.cpp" )
 
-include_directories( ${INCLUDE_SRC_DIR} ${INCLUDE_SRC_DIR}/parsers ${EXT_LIBMESH_SOLVER_INCLUDE_DIR} )
+include_directories( ${INCLUDE_SRC_DIR} ${INCLUDE_SRC_DIR}/parsers ${EXT_LIBMESH_SOLVER_INCLUDE_DIR} ${CARL_V2_DIR} )
 
 # --- Set CArl libraries
+add_library( carl_ph_client STATIC ${CARL_V2_DIR}/carl_ph_client.c )
+set_target_properties( carl_ph_client PROPERTIES C_STANDARD 11 )
+add_library( CARL_V2_SRV_OBJS OBJECT ${CARL_V2_DIR}/carl_ph_server.cpp )
 add_library( MISC_OBJS OBJECT                           ${MISC_SOURCES} )
 add_library( COMMON_OBJS OBJECT                         ${COMMON_SOURCES} )
 add_library( FETI_OBJS OBJECT                           ${FETI_SOURCES} )
@@ -165,8 +169,9 @@ foreach( CArl_dyn_source_file ${CARL_DYN_EXECS} )
     add_executable ( ${CArl_dyn_exec_name} ${CArl_dyn_source_file}
                      $<TARGET_OBJECTS:CARL_PARSERS_OBJS> $<TARGET_OBJECTS:COMMON_OBJS>
                      $<TARGET_OBJECTS:FETI_OBJS> $<TARGET_OBJECTS:MISC_OBJS>
-                     $<TARGET_OBJECTS:COUPLING_MATRIX_OBJS> $<TARGET_OBJECTS:PETSC_MATRIX_OPERATIONS_OBJS> )
-    target_link_libraries( ${CArl_dyn_exec_name} CGAL::CGAL CGAL::CGAL_Core ${Boost_LIBRARIES} )
+                     $<TARGET_OBJECTS:COUPLING_MATRIX_OBJS> $<TARGET_OBJECTS:PETSC_MATRIX_OPERATIONS_OBJS>
+                     $<TARGET_OBJECTS:CARL_V2_SRV_OBJS> )
+    target_link_libraries( ${CArl_dyn_exec_name} carl_ph_client CGAL::CGAL CGAL::CGAL_Core ${Boost_LIBRARIES} )
 
 endforeach( CArl_dyn_source_file ${CARL_DYN_EXECS} )
 

@@ -27,7 +27,8 @@ enum class MatModel : int
 {
   ELASTIC = 0,
   J2_KINISO = 1,
-  DRUCKER_PRAGER = 2
+  DRUCKER_PRAGER = 2,
+  CONCRETE_TENSION = 3
 };
 
 struct MatParams
@@ -49,6 +50,12 @@ struct MatParams
   double phi_deg = 0.0;   // friction angle [deg]
   double eta = 0.0;       // pressure sensitivity: 6 sin(phi) / (sqrt(3)*(3 - sin(phi)))
   double xi = 0.0;        // cohesion factor:      6 cos(phi) / (sqrt(3)*(3 - sin(phi)))
+
+  // Concrete tensile damage / contraction joint opening (ICOLD Theme A)
+  double ft = 3.6e6;      // dynamic tensile strength [Pa]
+  double Gf = 400.0;      // fracture energy [N/m]
+  double h_char = 5.0;    // characteristic element size [m]
+  double d_max = 0.90;    // max tensile damage (keeps compression & matrix well-conditioned)
 
   void finalize_elastic()
   {
@@ -216,6 +223,164 @@ inline void evaluate_constitutive(const MatParams& mp,
     return;
   }
 
+  // --------------------------------------------------- Model 3: Concrete Tensile Damage (Spectral Rankine/Mazars)
+  // Compression stays 100% intact when cracks/joints close; tensile softening yields a genuine nonsymmetric tangent!
+  if (mp.model == MatModel::CONCRETE_TENSION)
+  {
+    // 1. Exact 3x3 symmetric eigendecomposition of sig_tr via cyclic Jacobi
+    double A[3][3] = {
+      {sig_tr[0], sig_tr[3], sig_tr[5]},
+      {sig_tr[3], sig_tr[1], sig_tr[4]},
+      {sig_tr[5], sig_tr[4], sig_tr[2]}
+    };
+    double V[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+    for (int sw = 0; sw < 25; ++sw)
+    {
+      double off = A[0][1]*A[0][1] + A[0][2]*A[0][2] + A[1][2]*A[1][2];
+      if (off <= 1e-30 * (A[0][0]*A[0][0] + A[1][1]*A[1][1] + A[2][2]*A[2][2] + 1.0)) break;
+      const int pairs[3][2] = {{0,1},{0,2},{1,2}};
+      for (int ip = 0; ip < 3; ++ip)
+      {
+        int p = pairs[ip][0], q = pairs[ip][1];
+        double apq = A[p][q];
+        if (std::abs(apq) <= 1e-30) continue;
+        double tau = (A[q][q] - A[p][p]) / (2.0 * apq);
+        double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        double c = 1.0 / std::sqrt(1.0 + t * t), s = t * c;
+        A[p][p] -= t * apq; A[q][q] += t * apq; A[p][q] = A[q][p] = 0.0;
+        for (int r = 0; r < 3; ++r)
+        {
+          if (r != p && r != q)
+          {
+            double arp = A[r][p], arq = A[r][q];
+            A[r][p] = A[p][r] = c * arp - s * arq;
+            A[r][q] = A[q][r] = s * arp + c * arq;
+          }
+          double vrp = V[r][p], vrq = V[r][q];
+          V[r][p] = c * vrp - s * vrq;
+          V[r][q] = s * vrp + c * vrq;
+        }
+      }
+    }
+    double lam[3] = {A[0][0], A[1][1], A[2][2]};
+    double lamp[3] = {std::max(lam[0], 0.0), std::max(lam[1], 0.0), std::max(lam[2], 0.0)};
+
+    // Positive spectral projection S+ = sum_a lamp[a] * v_a v_a^T
+    double Sp[3][3] = {};
+    for (int a = 0; a < 3; ++a)
+      if (lamp[a] > 0.0)
+        for (int i = 0; i < 3; ++i)
+          for (int j = 0; j < 3; ++j)
+            Sp[i][j] += lamp[a] * V[i][a] * V[j][a];
+    const double sp_v[6] = {Sp[0][0], Sp[1][1], Sp[2][2], Sp[0][1], Sp[1][2], Sp[0][2]};
+    const double seq = std::sqrt(lamp[0]*lamp[0] + lamp[1]*lamp[1] + lamp[2]*lamp[2]);
+
+    // History kappa stored in prev.alpha[1], damage d stored in prev.epbar
+    const double k0 = std::max(mp.ft, 1.0);
+    const double k_prev = std::max(prev.alpha[1], k0);
+    const double d_prev = prev.epbar;
+    const bool loading = (seq > k_prev);
+    const double k_cur = loading ? seq : k_prev;
+
+    // Regularized fracture-energy exponential softening (beta_s = ft^2 * h_char / (E * Gf), clamped to [0.5, 4.0])
+    const double beta_s = std::max(0.5, std::min(4.0, (k0 * k0 * mp.h_char) / std::max(mp.E * mp.Gf, 1.0)));
+    double d_cur = d_prev;
+    double dd_dk = 0.0;
+    if (k_cur > k0)
+    {
+      const double ex = std::exp(-beta_s * (k_cur - k0) / k0);
+      d_cur = mp.d_max * (1.0 - (k0 / k_cur) * ex);
+      if (loading)
+        dd_dk = mp.d_max * (k0 / k_cur) * (1.0 / k_cur + beta_s / k0) * ex;
+    }
+
+    out.yielded = (d_cur > 1e-12 && seq > 1e-6 * k0);
+    out.trial_state.epbar = d_cur;
+    out.trial_state.alpha[1] = k_cur;
+
+    // Stress: sigma = sig_tr - d * S+, dsigma = dsig_tr - d * S+
+    for (int i = 0; i < 6; ++i)
+    {
+      out.sigma[i]  = sig_tr[i]  - d_cur * sp_v[i];
+      out.dsigma[i] = dsig_tr[i] - d_cur * sp_v[i];
+    }
+
+    // Exact closed-form nonsymmetric tangent C_tan = (I - d*P+ - 1_load * (dd/dk)/seq * s+ (x) (w*s+)) : C_e
+    double Ce[6][6];
+    build_elastic_C(mp, Ce);
+    if (d_cur <= 0.0 && dd_dk <= 0.0)
+    {
+      for (int i = 0; i < 6; ++i)
+        for (int j = 0; j < 6; ++j)
+          out.C[i][j] = Ce[i][j];
+    }
+    else
+    {
+      double theta[3][3];
+      for (int a = 0; a < 3; ++a)
+        for (int b = 0; b < 3; ++b)
+        {
+          if (a == b) theta[a][b] = (lam[a] > 0.0) ? 1.0 : 0.0;
+          else if (std::abs(lam[a] - lam[b]) > 1e-12 * std::max(1.0, std::abs(lam[a]) + std::abs(lam[b])))
+            theta[a][b] = (lamp[a] - lamp[b]) / (lam[a] - lam[b]);
+          else
+            theta[a][b] = (lam[a] > 0.0) ? 1.0 : 0.0;
+        }
+
+      // Build exact 6x6 Voigt matrix P+ = d(S+)/d(S)
+      double Pplus[6][6] = {};
+      const int v_i[6] = {0, 1, 2, 0, 1, 0};
+      const int v_j[6] = {0, 1, 2, 1, 2, 2};
+      for (int J = 0; J < 6; ++J)
+      {
+        const int r0 = v_i[J], c0 = v_j[J];
+        double M_ab[3][3];
+        for (int a = 0; a < 3; ++a)
+          for (int b = 0; b < 3; ++b)
+            M_ab[a][b] = (r0 == c0) ? (V[r0][a] * V[r0][b]) : (V[r0][a] * V[c0][b] + V[c0][a] * V[r0][b]);
+        double D[3][3] = {};
+        for (int a = 0; a < 3; ++a)
+          for (int b = 0; b < 3; ++b)
+          {
+            const double w_ab = theta[a][b] * M_ab[a][b];
+            if (w_ab == 0.0) continue;
+            for (int i = 0; i < 3; ++i)
+              for (int j = 0; j < 3; ++j)
+                D[i][j] += w_ab * V[i][a] * V[j][b];
+          }
+        Pplus[0][J] = D[0][0]; Pplus[1][J] = D[1][1]; Pplus[2][J] = D[2][2];
+        Pplus[3][J] = D[0][1]; Pplus[4][J] = D[1][2]; Pplus[5][J] = D[0][2];
+      }
+
+      const double wv[6] = {1.0, 1.0, 1.0, 2.0, 2.0, 2.0};
+      const double c_soft = (loading && seq > 1e-30) ? (dd_dk / seq) : 0.0;
+      double dS_dStr[6][6];
+      for (int I = 0; I < 6; ++I)
+        for (int J = 0; J < 6; ++J)
+          dS_dStr[I][J] = (I == J ? 1.0 : 0.0) - d_cur * Pplus[I][J] - c_soft * sp_v[I] * (wv[J] * sp_v[J]);
+
+      for (int I = 0; I < 6; ++I)
+        for (int K = 0; K < 6; ++K)
+        {
+          double sum = 0.0;
+          for (int J = 0; J < 6; ++J) sum += dS_dStr[I][J] * Ce[J][K];
+          out.C[I][K] = sum;
+        }
+    }
+
+    // Stored elastic energy & positive fracture dissipation
+    double wel = 0.0;
+    for (int i = 0; i < 6; ++i) wel += out.dsigma[i] * ee[i];
+    out.psi_el = 0.5 * std::max(wel, 0.0);
+    out.psi_hard = 0.0;
+    const double dd_inc = std::max(0.0, d_cur - d_prev);
+    const double Y_plus = (seq * seq) / std::max(2.0 * mp.E, 1.0);
+    out.ddiss = dd_inc * Y_plus;
+    out.trial_state.diss = prev.diss + out.ddiss;
+    return;
+  }
+
   // --------------------------------------------------- Model 2: Associative Drucker-Prager
   const double ns = stress_norm(s_tr);
   const double c_cur = mp.cohesion + mp.H_iso * prev.epbar;
@@ -344,7 +509,7 @@ inline void verify_material_tangents(int rank)
     if (rank == 0)
       std::cout << "  [NL-mat] FD tangent check " << name << ": rel_err = " << rel_err
                 << ", sym = " << rel_asym << " (yielded=" << base.yielded << ")" << std::endl;
-    if (rel_err > 1e-6 || rel_asym > 1e-13)
+    if (rel_err > 1e-6 || (mp.model != MatModel::CONCRETE_TENSION && rel_asym > 1e-13))
       throw std::runtime_error(std::string("Consistent tangent check failed for ") + name);
   };
 
@@ -370,5 +535,14 @@ inline void verify_material_tangents(int rank)
 
   const double eps_dp_apex[6] = {1.5e-3, 1.4e-3, 1.6e-3, 2e-5, -1e-5, 1e-5};
   check_case("DP_APEX", mdp, eps_dp_apex, z6, st);
+
+  MatParams mct;
+  mct.model = MatModel::CONCRETE_TENSION;
+  mct.E = 3.4e10; mct.mu = 3.4e10 / 2.4; mct.ft = 3.6e6; mct.Gf = 400.0; mct.h_char = 5.0; mct.d_max = 0.90;
+  mct.finalize_elastic();
+  GPState st_ct;
+  const double s0_ct[6] = {1.0e6, -2.0e6, -1.5e6, 0.3e6, -0.2e6, 0.4e6};
+  const double eps_ct[6] = {1.6e-4, -0.5e-4, 0.4e-4, 0.8e-4, -0.3e-4, 0.5e-4};
+  check_case("CONCRETE_TENSION_NONSYM", mct, eps_ct, s0_ct, st_ct);
 }
 } // namespace carl_nl
