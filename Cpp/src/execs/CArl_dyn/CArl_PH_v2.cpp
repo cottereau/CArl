@@ -496,7 +496,7 @@ static int run_v2(int argc, char **argv, MPI_Comm carl_comm, carl_ph_srv_t *srv,
     PetscInt nsteps = ip.outer_loop_times, mA = 1, out_every = 10;
     PetscInt recycle_max = 128, recycle_keep = 64, fcg_mmax = 60, cg_max_it = 80, nl_max_it = 8;
     PetscInt iqn_q = 8, iqn_cmax = 100, iqn_max_it = 60, mvj_restart = 8, mvj_rmax = 64;
-    PetscReal rtol = 1e-11, nl_rtol = 1e-10, ew_eta_max = 0.1, ew_fixed = -1.0;
+    PetscReal rtol = 1e-11, nl_rtol = 1e-10, ew_eta_max = 0.1, ew_fixed = -1.0, v_quiet = 1e-8;
     PetscReal iqn_eps_qr = 1e-3, iqn_omega0 = -1.0, sigma_noise = 1e-14, band_tau = 1e-5;
     PetscBool run_gates = PETSC_TRUE, gates_only = PETSC_FALSE, norm_D = PETSC_TRUE;
     PetscBool nonsym = PETSC_FALSE, blackbox_B = PETSC_FALSE, pc0_scale = PETSC_TRUE;
@@ -531,6 +531,7 @@ static int run_v2(int argc, char **argv, MPI_Comm carl_comm, carl_ph_srv_t *srv,
     PetscOptionsGetReal(NULL, NULL, "-nl_rtol", &nl_rtol, NULL);
     PetscOptionsGetReal(NULL, NULL, "-ph_ew_eta_max", &ew_eta_max, NULL);
     PetscOptionsGetReal(NULL, NULL, "-ph_ew_fixed", &ew_fixed, NULL);
+    PetscOptionsGetReal(NULL, NULL, "-ph_v_quiet", &v_quiet, NULL);
     PetscOptionsGetReal(NULL, NULL, "-ph_iqn_eps_qr", &iqn_eps_qr, NULL);
     PetscOptionsGetReal(NULL, NULL, "-ph_iqn_omega0", &iqn_omega0, NULL);
     PetscOptionsGetReal(NULL, NULL, "-ph_sigma_noise", &sigma_noise, NULL);
@@ -622,6 +623,14 @@ static int run_v2(int argc, char **argv, MPI_Comm carl_comm, carl_ph_srv_t *srv,
             invSqrtD[static_cast<size_t>(i)] = 1.0 / sqrtD[static_cast<size_t>(i)];
         }
     }
+    double sum_D = 0.0, sum_D2 = 0.0;
+    for (int32_t i = 0; i < L; ++i) {
+        sum_D  += D_diag[static_cast<size_t>(i)];
+        sum_D2 += D_diag[static_cast<size_t>(i)] * D_diag[static_cast<size_t>(i)];
+    }
+    const double q_fac = (v_quiet > 0.0) ? ((double)v_quiet / std::max((double)nl_rtol, 1e-12)) : 0.0;
+    const double quiet_scale_D = std::max(q_fac * std::sqrt(std::max(sum_D,  1e-30)), 1e-10);
+    const double quiet_scale_2 = std::max(q_fac * std::sqrt(std::max(sum_D2, 1e-30)), 1e-10);
 
     // 2. Connect Model B (SEM3D V2, id=2) via H0..H5 (Gate V2-G-map)
     V2ModelWrap modB;
@@ -1387,8 +1396,16 @@ static int run_v2(int argc, char **argv, MPI_Comm carl_comm, carl_ph_srv_t *srv,
             if (g_rank == 0) {
                 for (int32_t i = 0; i < L; ++i)
                     G[static_cast<size_t>(i)] = gB_free[static_cast<size_t>(i)] + h[static_cast<size_t>(i)] - gA[static_cast<size_t>(i)];
-                scale_D = std::max({carl_v2::vec_norm_invD(gA, invD), carl_v2::vec_norm_invD(gB_free, invD), 1e-30});
-                scale_2 = std::max({carl_v2::vec_norm2(gA), carl_v2::vec_norm2(gB_free), 1e-30});
+                scale_D = std::max({carl_v2::vec_norm_invD(gA, invD), carl_v2::vec_norm_invD(gB_free, invD), quiet_scale_D});
+                scale_2 = std::max({carl_v2::vec_norm2(gA), carl_v2::vec_norm2(gB_free), quiet_scale_2});
+                if (n == 0) {
+                    std::cout << "  [CArl-V2 step 0] ||gA||_2=" << std::scientific << carl_v2::vec_norm2(gA)
+                              << " ||gB_free||_2=" << carl_v2::vec_norm2(gB_free)
+                              << " ||G||_D=" << carl_v2::vec_norm_invD(G, invD)
+                              << " eps_D=" << (nl_rtol * scale_D)
+                              << " ||G||_2=" << carl_v2::vec_norm2(G)
+                              << " eps_2=" << (nl_rtol * scale_2) << std::fixed << std::endl;
+                }
             }
             MPI_Bcast(&scale_D, 1, MPI_DOUBLE, 0, g_comm);
             MPI_Bcast(&scale_2, 1, MPI_DOUBLE, 0, g_comm);
@@ -1406,6 +1423,8 @@ static int run_v2(int argc, char **argv, MPI_Comm carl_comm, carl_ph_srv_t *srv,
                 }
                 MPI_Bcast(&nG_D, 1, MPI_DOUBLE, 0, g_comm);
                 MPI_Bcast(&nG_2, 1, MPI_DOUBLE, 0, g_comm);
+                if (!std::isfinite(nG_D) || !std::isfinite(nG_2))
+                    die("Non-finite interface gap G at step " + std::to_string(n + 1) + " nl_it=" + std::to_string(nl_it));
                 if (nG_D <= eps_D && nG_2 <= eps_2) break;
 
                 // Refresh SW = S_A W + HW ONLY when tangent tag changed (0 SEM3D calls!)
@@ -1491,7 +1510,7 @@ static int run_v2(int argc, char **argv, MPI_Comm carl_comm, carl_ph_srv_t *srv,
                     }
                 };
 
-                int use_fgmres = nonsym ? 1 : 0;
+                int use_fgmres = (nonsym && tag != 0) ? 1 : 0;
                 if (!use_fgmres) {
                     for (int j = 0; j < cg_max_it; ++j) {
                         double nr_D = 0.0, nr_2 = 0.0;
@@ -1521,7 +1540,7 @@ static int run_v2(int argc, char **argv, MPI_Comm carl_comm, carl_ph_srv_t *srv,
                             Sd = sA_v;
                             carl_v2::vec_axpy(Sd, 1.0, hB_v);
                             const double rho = carl_v2::vec_dot(d, Sd);
-                            if (rho <= 1e-30 * carl_v2::vec_norm2(d) * carl_v2::vec_norm2(Sd)) {
+                            if (!std::isfinite(rho) || rho <= 1e-30 * carl_v2::vec_norm2(d) * carl_v2::vec_norm2(Sd)) {
                                 bad_rho = 1;
                             } else {
                                 const double alpha_f = carl_v2::vec_dot(d, r) / rho;
@@ -1543,32 +1562,45 @@ static int run_v2(int argc, char **argv, MPI_Comm carl_comm, carl_ph_srv_t *srv,
                     }
                 }
 
-                // FGMRES(30) fallback for nonsymmetric/indefinite tangents (tracks H_B z_j exactly!)
+                // D^{-1/2}-weighted FGMRES(30) for nonsymmetric/indefinite tangents (minimizes exact ||r||_{D^{-1}}!)
                 if (use_fgmres) {
                     const int m_gm = std::min<int>(30, (int)cg_max_it);
-                    double beta0 = (g_rank == 0) ? carl_v2::vec_norm2(r) : 0.0;
+                    double beta0 = (g_rank == 0) ? carl_v2::vec_norm_invD(r, invD) : 0.0;
                     MPI_Bcast(&beta0, 1, MPI_DOUBLE, 0, g_comm);
                     if (beta0 > 0.0) {
                         std::vector<std::vector<double>> V(1), Z, HZ;
-                        if (g_rank == 0) { V[0] = r; carl_v2::vec_scale(V[0], 1.0 / beta0); }
+                        if (g_rank == 0) {
+                            V[0].resize(static_cast<size_t>(L));
+                            for (int32_t i = 0; i < L; ++i)
+                                V[0][static_cast<size_t>(i)] = (invSqrtD[static_cast<size_t>(i)] * r[static_cast<size_t>(i)]) / beta0;
+                        }
                         std::vector<double> Hh(static_cast<size_t>((m_gm + 1) * m_gm), 0.0);
                         std::vector<double> cs(static_cast<size_t>(m_gm), 0.0), sn(static_cast<size_t>(m_gm), 0.0);
                         std::vector<double> g_gm(static_cast<size_t>(m_gm + 1), 0.0);
                         g_gm[0] = beta0;
                         int k_done = 0;
                         for (int j = 0; j < m_gm; ++j) {
-                            std::vector<double> zj, sA_v, hB_v, wj;
-                            apply_ADEF2(V[static_cast<size_t>(j)], zj);
+                            std::vector<double> rj, zj, sA_v, hB_v, wj;
+                            if (g_rank == 0) {
+                                rj.resize(static_cast<size_t>(L));
+                                for (int32_t i = 0; i < L; ++i)
+                                    rj[static_cast<size_t>(i)] = sqrtD[static_cast<size_t>(i)] * V[static_cast<size_t>(j)][static_cast<size_t>(i)];
+                            }
+                            apply_ADEF2(rj, zj);
                             apply_S_split(zj, sA_v, hB_v);
                             ++step_cg;
                             double r_est = 0.0;
                             if (g_rank == 0) {
-                                wj = sA_v; carl_v2::vec_axpy(wj, 1.0, hB_v);
+                                wj.resize(static_cast<size_t>(L));
+                                for (int32_t i = 0; i < L; ++i)
+                                    wj[static_cast<size_t>(i)] = invSqrtD[static_cast<size_t>(i)] * (sA_v[static_cast<size_t>(i)] + hB_v[static_cast<size_t>(i)]);
                                 Z.push_back(std::move(zj)); HZ.push_back(std::move(hB_v));
-                                for (int i = 0; i <= j; ++i) {
-                                    double h_ij = carl_v2::vec_dot(wj, V[static_cast<size_t>(i)]);
-                                    Hh[static_cast<size_t>(i * m_gm + j)] = h_ij;
-                                    carl_v2::vec_axpy(wj, -h_ij, V[static_cast<size_t>(i)]);
+                                for (int pass = 0; pass < 2; ++pass) {
+                                    for (int i = 0; i <= j; ++i) {
+                                        const double h_ij = carl_v2::vec_dot(wj, V[static_cast<size_t>(i)]);
+                                        Hh[static_cast<size_t>(i * m_gm + j)] += h_ij;
+                                        carl_v2::vec_axpy(wj, -h_ij, V[static_cast<size_t>(i)]);
+                                    }
                                 }
                                 const double h_next = carl_v2::vec_norm2(wj);
                                 Hh[static_cast<size_t>((j + 1) * m_gm + j)] = h_next;
@@ -1594,7 +1626,7 @@ static int run_v2(int argc, char **argv, MPI_Comm carl_comm, carl_ph_srv_t *srv,
                             }
                             k_done = j + 1;
                             MPI_Bcast(&r_est, 1, MPI_DOUBLE, 0, g_comm);
-                            if (r_est <= target_2) break;
+                            if (r_est <= target_D) break;
                         }
                         if (g_rank == 0 && k_done > 0) {
                             std::vector<double> R_gm(static_cast<size_t>(k_done * k_done), 0.0), rhs_gm(static_cast<size_t>(k_done)), y_gm;

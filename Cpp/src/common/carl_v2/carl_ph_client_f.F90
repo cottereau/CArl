@@ -208,7 +208,7 @@ contains
     call c_f_pointer(pa, ta, [nsub])
     alpha(1:nsub) = ta(1:nsub)
 
-    !$acc enter data copyin(idx, w, fb_prev) create(fb, vb)
+    !$acc enter data copyin(idx, w, fb_prev, fb, vb)
     fd = c_null_ptr; vd = c_null_ptr
 #if defined(_OPENACC) || defined(OPENACC)
     !$acc host_data use_device(fb, vb)

@@ -28,7 +28,8 @@ enum class MatModel : int
   ELASTIC = 0,
   J2_KINISO = 1,
   DRUCKER_PRAGER = 2,
-  CONCRETE_TENSION = 3
+  CONCRETE_TENSION = 3,
+  JOINT_FIXED = 4
 };
 
 struct MatParams
@@ -56,6 +57,8 @@ struct MatParams
   double Gf = 400.0;      // fracture energy [N/m]
   double h_char = 5.0;    // characteristic element size [m]
   double d_max = 0.90;    // max tensile damage (keeps compression & matrix well-conditioned)
+  bool snap_fix = false;  // Bazant-Oh snap-back protection: ft_eff = min(ft, sqrt(2*E*Gf/h_char))
+  double j_norm[3] = {0.0, 1.0, 0.0}; // fixed unit normal for JOINT_FIXED vertical contraction joints
 
   void finalize_elastic()
   {
@@ -277,13 +280,21 @@ inline void evaluate_constitutive(const MatParams& mp,
     const double seq = std::sqrt(lamp[0]*lamp[0] + lamp[1]*lamp[1] + lamp[2]*lamp[2]);
 
     // History kappa stored in prev.alpha[1], damage d stored in prev.epbar
-    const double k0 = std::max(mp.ft, 1.0);
+    // Bazant-Oh snap-back-free crack-band protection (when snap_fix=true): ft_eff = min(ft, sqrt(2*E*Gf/h_char))
+    double ft_use = mp.ft;
+    if (mp.snap_fix && mp.h_char > 1e-6 && mp.Gf > 0.0)
+    {
+      const double ft_sb = std::sqrt(2.0 * mp.E * mp.Gf / mp.h_char);
+      ft_use = std::min(ft_use, ft_sb);
+    }
+    const double k0 = std::max(ft_use, 1.0);
     const double k_prev = std::max(prev.alpha[1], k0);
     const double d_prev = prev.epbar;
     const bool loading = (seq > k_prev);
     const double k_cur = loading ? seq : k_prev;
 
-    // Regularized fracture-energy exponential softening (beta_s = ft^2 * h_char / (E * Gf), clamped to [0.5, 4.0])
+    // Regularized fracture-energy exponential softening (beta_s = ft_eff^2 * h_char / (E * Gf))
+    // With snap_fix=true, ft_eff^2*h_char/(E*Gf) <= 2.0 automatically (zero snap-back!)
     const double beta_s = std::max(0.5, std::min(4.0, (k0 * k0 * mp.h_char) / std::max(mp.E * mp.Gf, 1.0)));
     double d_cur = d_prev;
     double dd_dk = 0.0;
@@ -377,6 +388,79 @@ inline void evaluate_constitutive(const MatParams& mp,
     const double dd_inc = std::max(0.0, d_cur - d_prev);
     const double Y_plus = (seq * seq) / std::max(2.0 * mp.E, 1.0);
     out.ddiss = dd_inc * Y_plus;
+    out.trial_state.diss = prev.diss + out.ddiss;
+    return;
+  }
+
+  // --------------------------------------------------- Model 4: Fixed-Normal Vertical Contraction Joint
+  // Releases hoop tension normal to fixed plane n_j (with shear keys intact and full compression closure!)
+  if (mp.model == MatModel::JOINT_FIXED)
+  {
+    const double nx = mp.j_norm[0], ny = mp.j_norm[1], nz = mp.j_norm[2];
+    // Voigt projector m = n (x) n -> [nx^2, ny^2, nz^2, nx*ny, ny*nz, nx*nz]
+    // Stress normal projection: sn = m_w . sig_tr where m_w = [nx^2, ny^2, nz^2, 2*nx*ny, 2*ny*nz, 2*nx*nz]
+    const double mv[6] = {nx*nx, ny*ny, nz*nz, nx*ny, ny*nz, nx*nz};
+    const double mw[6] = {nx*nx, ny*ny, nz*nz, 2.0*nx*ny, 2.0*ny*nz, 2.0*nx*nz};
+    double sn = 0.0;
+    for (int i = 0; i < 6; ++i) sn += mw[i] * sig_tr[i];
+
+    const double k0 = std::max(mp.ft, 1.0);
+    const double k_prev = std::max(prev.alpha[1], k0);
+    const double d_prev = prev.epbar;
+    const bool loading = (sn > k_prev);
+    const double k_cur = loading ? sn : k_prev;
+
+    const double beta_s = std::max(0.5, std::min(4.0, (k0 * k0 * mp.h_char) / std::max(mp.E * mp.Gf, 1.0)));
+    double d_cur = d_prev;
+    double dd_dk = 0.0;
+    if (k_cur > k0)
+    {
+      const double ex = std::exp(-beta_s * (k_cur - k0) / k0);
+      d_cur = mp.d_max * (1.0 - (k0 / k_cur) * ex);
+      if (loading)
+        dd_dk = mp.d_max * (k0 / k_cur) * (1.0 / k_cur + beta_s / k0) * ex;
+    }
+
+    const double sn_pos = std::max(sn, 0.0);
+    out.yielded = (d_cur > 1e-12 && sn_pos > 1e-6 * k0);
+    out.trial_state.epbar = d_cur;
+    out.trial_state.alpha[1] = k_cur;
+
+    for (int i = 0; i < 6; ++i)
+    {
+      out.sigma[i]  = sig_tr[i]  - d_cur * sn_pos * mv[i];
+      out.dsigma[i] = dsig_tr[i] - d_cur * sn_pos * mv[i];
+    }
+
+    double Ce[6][6];
+    build_elastic_C(mp, Ce);
+    if (sn <= 0.0 || (d_cur <= 0.0 && dd_dk <= 0.0))
+    {
+      for (int i = 0; i < 6; ++i)
+        for (int j = 0; j < 6; ++j)
+          out.C[i][j] = Ce[i][j];
+    }
+    else
+    {
+      // d(sigma)/d(sig_tr) = I - (d_cur + 1_load * dd_dk * sn) * mv (x) mw
+      const double coef = d_cur + (loading ? dd_dk * sn : 0.0);
+      double dS_dStr[6][6];
+      for (int I = 0; I < 6; ++I)
+        for (int J = 0; J < 6; ++J)
+          dS_dStr[I][J] = (I == J ? 1.0 : 0.0) - coef * mv[I] * mw[J];
+      for (int I = 0; I < 6; ++I)
+        for (int K = 0; K < 6; ++K)
+        {
+          double sum = 0.0;
+          for (int J = 0; J < 6; ++J) sum += dS_dStr[I][J] * Ce[J][K];
+          out.C[I][K] = sum;
+        }
+    }
+    double wel = 0.0;
+    for (int i = 0; i < 6; ++i) wel += out.dsigma[i] * ee[i];
+    out.psi_el = 0.5 * std::max(wel, 0.0);
+    out.psi_hard = 0.0;
+    out.ddiss = std::max(0.0, d_cur - d_prev) * (sn_pos * sn_pos) / std::max(2.0 * mp.E, 1.0);
     out.trial_state.diss = prev.diss + out.ddiss;
     return;
   }
@@ -509,7 +593,7 @@ inline void verify_material_tangents(int rank)
     if (rank == 0)
       std::cout << "  [NL-mat] FD tangent check " << name << ": rel_err = " << rel_err
                 << ", sym = " << rel_asym << " (yielded=" << base.yielded << ")" << std::endl;
-    if (rel_err > 1e-6 || (mp.model != MatModel::CONCRETE_TENSION && rel_asym > 1e-13))
+    if (rel_err > 1e-6 || (mp.model != MatModel::CONCRETE_TENSION && mp.model != MatModel::JOINT_FIXED && rel_asym > 1e-13))
       throw std::runtime_error(std::string("Consistent tangent check failed for ") + name);
   };
 
@@ -544,5 +628,12 @@ inline void verify_material_tangents(int rank)
   const double s0_ct[6] = {1.0e6, -2.0e6, -1.5e6, 0.3e6, -0.2e6, 0.4e6};
   const double eps_ct[6] = {1.6e-4, -0.5e-4, 0.4e-4, 0.8e-4, -0.3e-4, 0.5e-4};
   check_case("CONCRETE_TENSION_NONSYM", mct, eps_ct, s0_ct, st_ct);
+
+  MatParams mjf = mct;
+  mjf.model = MatModel::JOINT_FIXED;
+  mjf.ft = 0.35e6; mjf.Gf = 50.0; mjf.h_char = 3.5;
+  mjf.j_norm[0] = 0.3; mjf.j_norm[1] = 0.9539392014169457; mjf.j_norm[2] = 0.0;
+  GPState st_jf;
+  check_case("JOINT_FIXED_NONSYM", mjf, eps_ct, s0_ct, st_jf);
 }
 } // namespace carl_nl
